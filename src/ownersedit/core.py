@@ -13,6 +13,7 @@ import json
 import logging
 import re
 import unicodedata
+import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -23,11 +24,26 @@ from .store import MemoryStore, Store
 
 LOG = logging.getLogger("ownersedit")
 Model = Callable[[str], str]
+Recipient = str | int | uuid.UUID | None
 
 # Values that systems write when they do not know the recipient. Treating one as a real recipient would pool
 # the text of everybody unknown. Compared without spaces and signs: "N/A", "<none>" and "no name" are all here.
-_NO_RECIPIENT = frozenset(["0", "na", "nan", "nat", "nil", "none", "null", "unknown", "undefined", "unspecified", "missing", "notset", "notfound", "noname", "norecipient", "anonymous", "nobody", "tbd", "customer", "client", "recipient", "ไม่ทราบ", "ไม่ทราบชื่อ", "ไม่ระบุ", "ไม่ระบุชื่อ", "ไม่มี", "ไม่มีชื่อ", "ไม่มีข้อมูล", "ลูกค้า"])
+_NO_RECIPIENT = frozenset([
+    "na", "nan", "nat", "nil", "none", "null", "unknown", "undefined", "unspecified", "missing", "notset", "notfound",
+    "notavailable", "notapplicable", "notspecified", "notprovided", "noname", "norecipient", "noemail", "noaddress",
+    "anonymous", "nobody", "tbd", "empty", "blank", "default", "false", "true", "guest", "someone", "everyone",
+    "everybody", "all", "customer", "client", "recipient", "unknowncustomer", "unknownclient", "unknownrecipient",
+    "unknownsender", "undisclosedrecipients", "ไม่ทราบ", "ไม่ทราบชื่อ", "ไม่ระบุ", "ไม่ระบุชื่อ", "ไม่มี", "ไม่มีชื่อ",
+    "ไม่มีข้อมูล", "ไม่มีอีเมล", "ลูกค้า", "ทุกคน"])
+# The same in front of the @, where fewer words are safe to refuse: "na@" or "guest@" can be a real mailbox.
+_NO_MAILBOX = frozenset(["none", "null", "nil", "unknown", "undefined", "missing", "noname", "noemail",
+                         "anonymous", "nobody"])
+# Senders that write for everybody: their mails belong to many different people.
+_ROBOT = re.compile(r"(?:.*[._+-])?(?:no[-_.]?reply|do[-_.]?not[-_.]?reply|mailer-daemon|postmaster|bounces?|notifications?)"
+                    r"(?:[._+-].*)?", re.IGNORECASE)
+_ADDRESS = re.compile(r"[^\s<>,;:\"()\[\]\\@]+@[^\s<>,;:\"()\[\]\\@]+")
 _CONTACT = re.compile(r"https?://|www\.|\S@\S", re.IGNORECASE)
+_LINK = re.compile(r"\S+@\S+|https?://\S+|www\.\S+", re.IGNORECASE)
 _WORD = re.compile(r"[^\W\d_]+")
 _CLOSED = ("rejected", "retired")
 MAX_RULE_CHARS = 200
@@ -94,27 +110,34 @@ class Context:
 
 class Learner:
     """min_support = different pairs a rule needs · min_rate = share of the chances where the person made the same
-    change · min_recipients = different recipients behind a shared rule · conflicts(hand_text, learned_text) = your
-    own check for clashes in meaning · tokenizer = a word segmenter, better than the built-in one for Thai."""
+    change · min_recipients = different recipients behind a shared rule · min_kept = share of the text that must
+    survive before a pair teaches phrases: in a text written anew every phrase is gone, which says nothing about one of
+    them · conflicts(hand_text, learned_text) = your own check for clashes in meaning · tokenizer = a word segmenter,
+    better than the built-in one for Thai ·
+    identify(recipient) = your own register: the account behind an address, None = nobody (your own mailbox, an
+    address that two customers share)."""
 
     def __init__(self, store: Store | None = None, model: Model | None = None, *, min_support: int = 3,
-                 min_rate: float = 0.75, min_recipients: int = 2, window: int = 200, share: bool = True,
-                 conflicts: Callable[[str, str], bool] | None = None, tokenizer: T.Tokenizer = T.tokens) -> None:
+                 min_rate: float = 0.75, min_recipients: int = 2, min_kept: float = 0.5,
+                 window: int = 200, share: bool = True, conflicts: Callable[[str, str], bool] | None = None,
+                 tokenizer: T.Tokenizer = T.tokens, identify: Callable[[str], str | None] | None = None) -> None:
         if min_support < 2 or min_recipients < 2 or not 0.5 < min_rate <= 1:
             raise ValueError("min_support and min_recipients must be at least 2, min_rate above 0.5 and up to 1")
+        if not 0 <= min_kept <= 1:
+            raise ValueError("min_kept is a share: 0 to 1")
         self.store: Store = store if store is not None else MemoryStore()
-        self.model, self.conflicts, self.tok = model, conflicts, tokenizer
+        self.model, self.conflicts, self.tok, self.identify = model, conflicts, tokenizer, identify
         self.min_support, self.min_rate, self.min_recipients = min_support, min_rate, min_recipients
-        self.window, self.share = window, share
+        self.window, self.share, self.min_kept = window, share, min_kept
 
     # ---- pairs ----------------------------------------------------------------------------------------------
-    def record(self, draft: str, sent: str, recipient: str | None = None, *, kind: str = "", request: str = "",
-               id: str | None = None, at: str | None = None) -> str:
+    def record(self, draft: str, sent: str, recipient: Recipient = None, *, kind: str = "", request: str = "",
+               id: str | None = None, at: str | datetime | None = None) -> str:
         """Keep one pair. The same id again replaces the pair (a second send of the same draft)."""
         if not T.norm(draft) or not T.norm(sent):
             raise ValueError("a pair needs both the draft and the text that was sent")
         at = _utc(at) if at else _now()
-        rec = recipient_key(recipient)
+        rec = self._who(recipient)
         pid = id or _hash("pair", rec or "", kind, draft, sent, at)
         old = self._get("pairs", pid)
         if old and recipient_key(old["recipient"]) not in (None, rec):
@@ -123,10 +146,9 @@ class Learner:
         self.store.put("pairs", pid, asdict(Pair(pid, draft, sent, rec, kind, request, at)))
         return pid
 
-    def pairs(self, recipient: str | None = None, kind: str | None = None) -> list[Pair]:
+    def pairs(self, recipient: Recipient = None, kind: str | None = None) -> list[Pair]:
         """Pairs of one recipient, oldest first. No recipient = an empty list, never everybody's."""
-        rec = recipient_key(recipient)
-        return [] if rec is None else [p for p in self._pairs(kind) if p.recipient == rec]
+        return self._own(self._who(recipient), kind)
 
     def approve_example(self, pair_id: str, by: str) -> None:
         """Let the sent text of this pair be shown as an example, to the same recipient only."""
@@ -138,10 +160,10 @@ class Learner:
         doc.update(example="approved", decided_by=_person(by))
         self.store.put("pairs", pair_id, doc)
 
-    def forget(self, recipient: str) -> int:
+    def forget(self, recipient: Recipient) -> int:
         """Delete everything kept about a recipient. Shared rules without enough behind them after that
         go too: their words may be the words of this recipient."""
-        rec = recipient_key(recipient)
+        rec = self._who(recipient)
         if rec is None:
             raise ValueError("forget needs a recipient")
         gone = {p.id for p in self._pairs(None) if p.recipient == rec}
@@ -165,12 +187,12 @@ class Learner:
         rows = [Rule(**d) for d in self.store.all("rules")]
         return [r for r in rows if status is None or r.status == status]
 
-    def add_rule(self, text: str, by: str, *, recipient: str | None = None, kind: str = "",
+    def add_rule(self, text: str, by: str, *, recipient: Recipient = None, kind: str = "",
                  keep: list[str] | None = None, avoid: list[str] | None = None, topic: str = "") -> Rule:
         """A rule set by hand: in force at once, and stronger than anything learned."""
         if not T.norm(text):
             raise ValueError("empty rule")
-        rec = recipient_key(recipient)
+        rec = self._who(recipient)
         if recipient is not None and rec is None:
             raise ValueError("not a recipient: leave it out only when the rule is for everybody")
         r = Rule(_hash("hand", rec or "", kind, text), T.norm(text), rec, kind, "hand", "approved", "hand",
@@ -207,9 +229,16 @@ class Learner:
         """Take an approved rule, learned or set by hand, out of use."""
         return self._close(rule_id, "retired", by, why, ("approved",))
 
-    def context(self, recipient: str | None = None, kind: str = "", max_examples: int = 2) -> Context:
-        """What the next draft may see. Unknown recipient = shared rules only."""
-        rec = recipient_key(recipient)
+    def context(self, recipient: Recipient = None, kind: str = "", max_examples: int = 2) -> Context:
+        """What the next draft may see. Unknown recipient = shared rules only, also when identify() fails."""
+        try:
+            rec = self._who(recipient)
+        except Exception as e:
+            LOG.warning("identify() failed (%s): shared rules only", type(e).__name__)
+            rec = None
+        return self._context(rec, kind, max_examples)
+
+    def _context(self, rec: str | None, kind: str, max_examples: int) -> Context:
         hand = self._hand(rec, kind)
         learned = [r for r in self.rules("approved") if r.source == "learned" and _applies(r, rec, kind)
                    and not self._clash(r, hand)]
@@ -219,7 +248,7 @@ class Learner:
         hand_texts = [r.text for r in hand]
         examples = []
         if rec is not None:
-            for p in reversed(self.pairs(rec, kind)):
+            for p in reversed(self._own(rec, kind)):
                 shown = _clip(T.mask_numbers(T.norm(p.sent)), 300)
                 if len(examples) < max_examples and p.example == "approved" and shown not in examples \
                         and not any(self._has(p.sent, w) for r in hand for w in r.avoid):
@@ -275,7 +304,7 @@ class Learner:
                 out.append({"rule": r, "against": bad})
         return out
 
-    def trend(self, recipient: str | None = None, last: int = 20) -> dict:
+    def trend(self, recipient: Recipient = None, last: int = 20) -> dict:
         """Is it working? Median share of the draft that had to change: the last pairs against the ones before."""
         rows = self._pairs(None) if recipient is None else self.pairs(recipient)
         costs = [T.cost(p.draft, p.sent) for p in rows[-2 * last:]]
@@ -292,7 +321,7 @@ class Learner:
                 and (r.recipient is None or p.recipient == r.recipient)][-max_pairs:]
         without, with_ = [], []
         for p in rows:
-            ctx = self.context(p.recipient, p.kind, max_examples=0)
+            ctx = self._context(p.recipient, p.kind, max_examples=0)
             ctx.learned = [t for t in ctx.learned if t != r.text]
             without.append(T.cost(write(p.request, ctx.text()), p.sent))
             ctx.learned.insert(0, r.text)
@@ -305,6 +334,7 @@ class Learner:
     # ---- how rules are found ----------------------------------------------------------------------------------
     def _from_phrases(self, rec: str | None, kind: str, group: list[Pair]) -> list[Rule]:
         docs = [(p.id, self.tok(T.mask_facts(p.draft)), self.tok(T.mask_facts(p.sent))) for p in group]
+        docs = [d for d in docs if T.kept(d[1], d[2]) >= self.min_kept]
         out = []
         for added in (False, True):
             typ = "include" if added else "avoid"
@@ -460,6 +490,9 @@ class Learner:
         low = words.casefold()
         if any(rec.casefold() in low for rec in where if rec and len(rec) >= 3):
             return True
+        boxes = [rec.partition("@")[0] for rec in where if rec and "@" in rec]
+        if any(len(b) >= 4 and not b.isalpha() and b in low for b in boxes):      # "ann.lee"; plain words: see below
+            return True
 
         def private(found: set[str | None]) -> bool:
             return bool(found) and len(found - {None}) < 2
@@ -467,10 +500,14 @@ class Learner:
         if any(private({rec for rec, t in texts.items() if low[i:i + COPY_CHARS] in t})
                for i in range(len(low) - COPY_CHARS + 1)):
             return True
-        # a word that the texts only ever write with a capital is most likely a name
-        seen = {rec: set(_WORD.findall(t)) for rec, t in where.items()}
+        # a word that the texts only ever write with a capital is most likely a name, and so is a word of the address
+        seen = {rec: set(_WORD.findall(_LINK.sub(" ", t))) for rec, t in where.items()}
+        inside = {rec: {w for w in _WORD.findall(rec) if len(w) >= 4} for rec in where if rec and "@" in rec}
         for w in {w.casefold() for w in _WORD.findall(words)}:
             forms = {rec: [v for v in vs if v.casefold() == w] for rec, vs in seen.items()}
+            owners = {rec for rec, ws in inside.items() if w in ws}
+            if owners and private(owners | {rec for rec, vs in forms.items() if vs}):
+                return True
             if all(v[0].isupper() for vs in forms.values() for v in vs) and private({k for k, vs in forms.items() if vs}):
                 return True
         return False
@@ -480,6 +517,14 @@ class Learner:
         """A row only when it is the row that was asked for."""
         doc = self.store.get(table, key)
         return doc if doc and doc.get("id") == key else None
+
+    def _who(self, recipient: Recipient) -> str | None:
+        """The key for a recipient given from outside. Rows in the store hold the answer already."""
+        rec = recipient_key(recipient)
+        return rec if rec is None or self.identify is None else recipient_key(self.identify(rec))
+
+    def _own(self, rec: str | None, kind: str | None) -> list[Pair]:
+        return [] if rec is None else [p for p in self._pairs(kind) if p.recipient == rec]
 
     def _pairs(self, kind: str | None) -> list[Pair]:
         rows = [Pair(**d) for d in self.store.all("pairs")]
@@ -520,14 +565,42 @@ class Learner:
         self.store.put("rules", r.id, asdict(r))
 
 
-def recipient_key(recipient: str | None) -> str | None:
-    """One spelling per recipient. None = unknown. Use a stable id (an address, an account number), not a name."""
-    text = unicodedata.normalize("NFKC", str(recipient or ""))
-    key = " ".join("".join(c for c in text if unicodedata.category(c) != "Cf").split())
+def recipient_key(recipient: Recipient) -> str | None:
+    """One spelling per recipient. None = unknown. Use a stable id (an address, an account number), not a name.
+
+    In doubt the answer is None: that costs some learning, a wrong key shows one person's text to another.
+    """
+    if isinstance(recipient, bool) or not isinstance(recipient, (str, int, uuid.UUID)):
+        return None                                               # a list, a dict, NaN, bytes: not one recipient
+    key = _plain(str(recipient))
+    if "@" in key:
+        return _mailbox(key)
     bare = "".join(c for c in key.casefold() if unicodedata.category(c)[0] in "LMN")
-    if not bare or bare in _NO_RECIPIENT:
+    if not bare or bare in _NO_RECIPIENT or re.fullmatch(r"-\d+|0+", key) or re.search(r"[,;<>]", key.strip("<>")) \
+            or key.endswith("<>"):
         return None
-    return key.casefold() if "@" in key else key                  # other ids can differ by capitals alone
+    return key                                                    # ids can differ by capitals alone
+
+
+def _mailbox(key: str) -> str | None:
+    """'Ann <ann@x>', 'mailto:ann@x' and 'ANN@x' are all ann@x. Several addresses or a robot = nobody."""
+    name, addr = "", key
+    if key.endswith(">") and "<" in key:
+        name, addr = key[:-1].rsplit("<", 1)
+    if addr[:7].casefold() == "mailto:":
+        addr = addr[7:].partition("?")[0]
+    addr, name = (_plain(t.strip().strip("'").casefold()).rstrip(".") for t in (addr, name.strip().strip('"')))
+    local = addr.partition("@")[0]
+    if not _ADDRESS.fullmatch(addr) or ("@" in name and name != addr) or _ROBOT.fullmatch(local) \
+            or "".join(c for c in local if c.isalnum()) in _NO_MAILBOX:
+        return None
+    return addr
+
+
+def _plain(text: str) -> str:
+    """One way to write the same characters; signs that nobody can see go out."""
+    text = unicodedata.normalize("NFKC", text)
+    return " ".join(unicodedata.normalize("NFKC", "".join(c for c in text if unicodedata.category(c) != "Cf")).split())
 
 
 def _applies(r: Rule, rec: str | None, kind: str) -> bool:
@@ -560,9 +633,16 @@ def _event(event: str, by: str, note: str = "") -> dict:
     return {"event": event, "by": by, "at": _now(), "note": note}
 
 
-def _utc(at: str) -> str:
-    t = datetime.fromisoformat(at.replace("Z", "+00:00"))
-    return (t if t.tzinfo else t.replace(tzinfo=timezone.utc)).astimezone(timezone.utc).isoformat(
+def _utc(at: str | datetime) -> str:
+    """One form for every time. Python 3.10 reads fewer forms than databases write, such as "10:59:43.86+00"."""
+    if not isinstance(at, datetime):
+        m = re.fullmatch(r"(\d{4}-\d\d-\d\d[T ]\d\d:\d\d)(:\d\d)?(?:[.,](\d+))?\s*(?:([+-]\d\d)(?::?(\d\d))?|[Zz])?",
+                         at.strip())
+        if m:
+            zone = f"{m[4]}:{m[5] or '00'}" if m[4] else "+00:00"
+            at = f"{m[1]}{m[2] or ':00'}.{(m[3] or '0')[:6]:0<6}{zone}"
+        at = datetime.fromisoformat(at)
+    return (at if at.tzinfo else at.replace(tzinfo=timezone.utc)).astimezone(timezone.utc).isoformat(
         timespec="microseconds")
 
 

@@ -77,6 +77,16 @@ def changed_runs(before: list[str], after: list[str]) -> tuple[list[list[str]], 
     return [g for g in gone if g], [c for c in came if c]
 
 
+def kept(before: list[str], after: list[str]) -> float:
+    """How much of the shorter side is still the other one: 1 = only cut or only added to, 0 = written anew."""
+    a, b = "".join(before), "".join(after)
+    if a == b:
+        return 1.0
+    same = sum(n for n in (len("".join(before[i:i + n])) for i, _j, n in SequenceMatcher(
+        None, before, after, autojunk=False).get_matching_blocks()) if n >= 5)       # shorter ones are coincidence
+    return same / max(1, min(len(a), len(b)))
+
+
 def cost(draft: str, sent: str) -> float:
     """How much of the draft had to change: 0 = sent as it was, 1 = nothing kept."""
     a, b = tokens(draft), tokens(sent)

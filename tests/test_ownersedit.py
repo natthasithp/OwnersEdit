@@ -1,6 +1,8 @@
 """All texts, names and addresses here are made up."""
 import json
 import random
+import unicodedata
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -577,3 +579,123 @@ def test_trial_of_an_approved_rule_compares_with_and_without_it():
     seen = []
     lrn.trial(rule.id, lambda q, rules: seen.append(rule.text in rules) or "y")
     assert seen == [False, True]
+
+
+# ---- who the recipient is --------------------------------------------------------------------------------------
+@pytest.mark.parametrize("same", ["ann@kite.test", "ANN@Kite.test", "Ann Lee <ann@kite.test>", '"Lee, Ann" <Ann@kite.test>',
+                                  "<ann@kite.test>", "mailto:ann@kite.test?subject=hi", "'ann@kite.test'",
+                                  "'ann@kite.test' <ann@kite.test>", "ann@kite.test.", "ann\u200b@kite.test"])
+def test_one_mailbox_has_one_key_however_it_is_written(same):
+    """Two spellings would count as two people, and a habit with one person would become a rule for everybody."""
+    assert recipient_key(same) == "ann@kite.test"
+    lrn = Learner()
+    teach(lrn, ["ann@kite.test", same], opener="Your secret word is bluebird.")
+    assert {r.recipient for r in lrn.propose()["proposed"]} == {"ann@kite.test"}
+    assert lrn.context("zoe@drum.test").learned == []
+
+
+@pytest.mark.parametrize("nobody", [
+    "ann@kite.test, bo@drum.test", "ann@kite.test;bo@drum.test", '"ann@kite.test" <bo@drum.test>', "ann@kite.test\nbcc: bo@drum.test",
+    "noreply@kite.test", "No-Reply@kite.test", "do_not_reply@kite.test", "shop+bounces@kite.test", "mailer-daemon@kite.test",
+    "notifications@kite.test", "unknown@unknown", "none@none.test", "@kite.test", "ann@", "ann@@kite.test", "a b@kite.test",
+    ["ann@kite.test"], {"email": None}, ("ann", "bo"), b"ann", True, 1.5, float("nan"), object(), 0, -1, "0", "-1", "000",
+    "Ann <>", "U1, U2", "U1;U2", "not available", "Unknown customer", "undisclosed-recipients:;", "false"])
+def test_not_one_recipient_is_nobody(nobody):
+    assert recipient_key(nobody) is None
+    lrn = Learner()
+    teach(lrn, [nobody], 6)
+    assert lrn.propose()["proposed"] == [] == lrn.context(nobody).learned == lrn.pairs(nobody)
+
+
+def test_real_recipients_keep_their_own_key():
+    for a, b in [("o'brien@kite.test", "brien@kite.test"), ("ann+a@kite.test", "ann+b@kite.test"), ("U-aB", "U-Ab"),
+                 ("12", "120"), ("reply.ann@kite.test", "ann@kite.test"), ("na@kite.test", "guest@kite.test")]:
+        assert None not in (recipient_key(a), recipient_key(b)) and recipient_key(a) != recipient_key(b)
+    assert recipient_key(12) == "12" and recipient_key("สมใจ") == "สมใจ"
+
+
+def test_a_key_is_its_own_key():
+    """Keys are read back from the store and made again: a changed key would hide rows from forget()."""
+    def plain(c):                                               # one that no step ever changes; most of Unicode
+        return unicodedata.category(c) in ("Cn", "Co", "Lo") and unicodedata.normalize("NFKC", c) == c == c.casefold()
+    for c in (c for c in map(chr, range(0x110000)) if not plain(c)):
+        for raw in (f"a{c}b", f"{c}b@kite.test", f"b@kite{c}"):
+            key = recipient_key(raw)
+            assert key is None or recipient_key(key) == key, hex(ord(c))
+
+
+def test_identify_joins_addresses_and_leaves_out_shared_and_own_ones():
+    register = {"ann@kite.test": "K1", "ann@home.test": "K1", "K1": "wrong: a stored key is not looked up again"}
+    lrn = Learner(identify=lambda a: None if a in ("me@own.test", "desk@both.test") else register.get(a, a))
+    teach(lrn, ["Ann <ann@kite.test>", "ann@home.test"], opener="Your secret word is bluebird.")
+    teach(lrn, ["me@own.test", "desk@both.test"], 6, opener="Copper lanterns hum softly tonight.")
+    made = lrn.propose()["proposed"]
+    assert made and {r.recipient for r in made} == {"K1"}
+    for r in made:
+        lrn.approve(r.id, by="Ann")
+    assert lrn.context("ann@home.test").learned and lrn.context("me@own.test").learned == []
+    assert lrn.trend("ann@home.test")["pairs"] == 4 == lrn.forget("ann@kite.test")
+
+
+def test_a_failing_identify_gives_shared_rules_only_and_records_nothing():
+    lrn = Learner()
+    lrn.add_rule("Be brief", by="Ann")
+    lrn.add_rule("Mention the kite", by="Ann", recipient="ann@kite.test")
+
+    def broken(_address):
+        raise TimeoutError
+    lrn.identify = broken
+    assert lrn.context("ann@kite.test").hand == ["Be brief"]
+    for call in (lambda: lrn.record("a b", "a c", "ann@kite.test"), lambda: lrn.forget("ann@kite.test"),
+                 lambda: lrn.add_rule("x", by="Ann", recipient="ann@kite.test")):
+        with pytest.raises(TimeoutError):
+            call()
+    assert lrn.store.all("pairs") == []
+
+
+@pytest.mark.parametrize("at", ["2026-07-10 10:59:43.86+00", "2026-07-10T10:59:43.860000Z", "2026-07-10 17:59:43.86+07", "2026-07-10T17:59:43.86+0700",
+                                "2026-07-10 10:59:43.86", datetime(2026, 7, 10, 10, 59, 43, 860000),
+                                datetime(2026, 7, 10, 17, 59, 43, 860000, timezone(timedelta(hours=7)))])
+def test_times_as_databases_write_them(at):
+    lrn = Learner()
+    lrn.record("a b", "a c", "ann", at=at)
+    assert lrn.pairs("ann")[0].at == "2026-07-10T10:59:43.860000+00:00"
+
+
+def test_a_date_alone_is_a_time_and_nonsense_is_refused():
+    lrn = Learner()
+    lrn.record("a b", "a c", "ann", at="2026-07-10")
+    lrn.record("a b", "a c", "ann", at="2026-07-10T10:59")
+    assert [p.at[:16] for p in lrn.pairs("ann")] == ["2026-07-10T00:00", "2026-07-10T10:59"]
+    with pytest.raises(ValueError):
+        lrn.record("a b", "a c", "ann", at="yesterday")
+
+
+def test_a_text_written_anew_teaches_no_phrases():
+    """Seen on real mail: when most drafts are thrown away, every phrase in them looks like one that is always cut."""
+    words = ["river", "stone", "maple", "cloud", "amber", "violet", "harbor", "meadow", "copper", "lantern", "willow"]
+    rng = random.Random(5)
+    for lrn, found in ((Learner(), False), (Learner(min_kept=0), True)):
+        for i in range(8):
+            lrn.record(f"Our gardens open whenever sunshine returns. {' '.join(rng.choices(words, k=12))}",
+                       f"Quick note: {' '.join(rng.choices(words, k=9))} thanks", f"p{i % 3}@kite.test")
+        assert any(r.phrase for r in lrn.propose()["proposed"]) is found
+    with pytest.raises(ValueError):
+        Learner(min_kept=1.5)
+    assert T.kept(["blue", "kites", "fly"], ["blue", "kites", "fly"]) == 1 == T.kept(["dear", "blue", "kites"], ["blue", "kites"])
+    assert T.kept(["blue", "kites"], ["red", "lanterns"]) == 0 == T.kept(["blue"], [])
+
+
+@pytest.mark.parametrize("rule", ["Greet marisol first", "Greet Marisol first", "Name quillfeather in the subject"])
+def test_an_address_in_the_text_does_not_hide_a_name(rule):
+    lrn = Learner()
+    lrn.record("Dear Marisol, write to marisol@quillfeather.test. Contact us.", "Marisol, marisol@quillfeather.test. Contact us.",
+               "marisol@quillfeather.test")
+    lrn.record("Contact us at noon", "Contact us", "contact@drum.test")
+    assert lrn._gives_away(rule)
+    assert not lrn._gives_away("Leave out contact us")
+    lrn.record("Hi there", "Hi", "bo_k7@drum.test")
+    assert lrn._gives_away("Greet bo_k7 first")
+    by_account = Learner()                                      # an account number says nothing about the name
+    by_account.record("Dear Marisol, write to marisol@quillfeather.test.", "Marisol, marisol@quillfeather.test.", "K1")
+    assert by_account._gives_away(rule) or "quillfeather" in rule

@@ -41,15 +41,17 @@ prompt += learner.context("ann@example.com", kind="mail").text()
 
 ## What the code guarantees
 
-1. **Texts of one recipient never reach another.** No recipient, or a stand-in such as `unknown` or `n/a`, gets shared
-   rules only. The learner checks every row itself, also when your store returns too many rows or the wrong one.
+1. **Texts of one recipient never reach another.** No recipient, a stand-in such as `unknown` or `n/a`, several addresses
+   at once, or a robot such as `noreply@` gets shared rules only. `Ann <ann@example.com>` and `ANN@example.com` are one
+   recipient. The learner checks every row itself, also when your store returns too many rows or the wrong one.
 2. **Nothing learned is used before a named person approved it.**
 3. **A rule set by hand wins**, also when it is written after the learned one. It is checked when a rule is proposed,
    approved and read.
 4. **A failed model call is counted as failed**, never as "nothing to learn".
 
 A rule needs 3 different pairs, 75% of the chances, and for a rule for everybody 2 different recipients. All three can
-be changed, not switched off. For a rule written by a model, the 75% counts the edits the model itself lists for and
+be changed, not switched off. A phrase is learned only from texts that were edited, not written anew: at least half of
+the shorter text must be found in the other one (`min_kept=0.5`; 0 = learn from every pair, with many weak proposals). For a rule written by a model, the 75% counts the edits the model itself lists for and
 against it. At most 10 proposals come out of one run.
 
 ## What it cannot guarantee
@@ -65,8 +67,13 @@ against it. At most 10 proposals come out of one run.
 - Texts are stored as they are, unencrypted. Protect the database file.
 - Thai is cut into written clusters, not words, so a proposed phrase can start or end inside a word. Pass a word
   segmenter as `tokenizer` for cleaner phrases, or fix the wording when approving.
-- `recipient` should be a stable id. Two addresses of one person are two recipients. Many stand-ins for "unknown" are
-  recognised, not all: pass `None` when you do not know. Capitals count, except in mail addresses.
+- `recipient` should be a stable id: a string, an int or a UUID; anything else counts as unknown. An id with an `@` must
+  be a mail address, and one with `,` `;` `<` or `>` counts as unknown. Many stand-ins for "unknown" are recognised, not
+  all: pass `None` when you do not know. Capitals count, except in mail addresses.
+- The package cannot know that two addresses belong to one customer, that two customers share an address, or which
+  mailboxes are your own. Tell it: `Learner(..., identify=my_register)`, a function from address to account id, or `None`
+  for nobody. When it fails, `context()` gives shared rules only and the other calls raise.
+- A pair recorded without a recipient cannot be found by `forget()`.
 - Numbers, months and weekdays are never learned. Other facts can be: a name you always correct for one recipient is
   proposed for that recipient. Reject it if it is not a rule.
 - Without a model, very short changes are not learned, except Thai polite words (ค่ะ, ครับ, ดิฉัน, ผม).
