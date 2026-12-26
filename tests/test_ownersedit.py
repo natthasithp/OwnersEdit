@@ -699,3 +699,63 @@ def test_an_address_in_the_text_does_not_hide_a_name(rule):
     by_account = Learner()                                      # an account number says nothing about the name
     by_account.record("Dear Marisol, write to marisol@quillfeather.test.", "Marisol, marisol@quillfeather.test.", "K1")
     assert by_account._gives_away(rule) or "quillfeather" in rule
+
+
+# ---- ideas taken over from other tools ---------------------------------------------------------------------------
+def test_two_opposite_learned_rules_cannot_both_be_in_use():
+    lrn = Learner()
+    ids = teach(lrn, ["ann"], 3)
+    cut = next(r for r in lrn.propose()["proposed"] if r.type == "avoid")
+    lrn.approve(cut.id, by="Ann")
+    for pid in ids:
+        lrn.store.delete("pairs", pid)
+    for i in range(3):
+        lrn.record(BODIES[i], f"{OPENER} {BODIES[i]}", "ann")
+    put = next(r for r in lrn.propose()["proposed"] if r.type == "include" and r.phrase == cut.phrase)
+    with pytest.raises(ValueError, match="opposite"):
+        lrn.approve(put.id, by="Ann")
+    lrn.retire(cut.id, by="Ann")
+    lrn.approve(put.id, by="Ann")
+    assert lrn.context("ann").learned == [put.text]
+
+
+def test_review_looks_at_recent_chances_only():
+    lrn = Learner()
+    teach(lrn, ["ann"], 3)
+    rule = next(r for r in lrn.propose()["proposed"] if r.type == "avoid")
+    lrn.approve(rule.id, by="Ann")
+
+    def later(kept, n):
+        for _ in range(n):
+            lrn.record(f"{OPENER} {BODIES[0]}", f"{OPENER if kept else ''} {BODIES[0]}", "ann")
+    later(True, 2)
+    later(False, 4)
+    assert lrn.review() == []                                      # gone against twice, but followed since
+    later(True, 3)
+    assert [(len(x["against"]), x["followed"]) for x in lrn.review()] == [(3, 2)]
+
+
+def test_rejected_forever_stays_away_also_with_new_edits_and_other_length():
+    for forever in (True, False):
+        lrn = Learner()
+        teach(lrn, ["ann"], 3)
+        for r in lrn.propose()["proposed"]:
+            lrn.reject(r.id, by="Ann", forever=forever)
+        teach(lrn, ["ann"], 6)
+        teach(lrn, ["ann"], 6, opener="I hope this message finds you well today.")
+        assert bool(lrn.propose()["proposed"]) is not forever
+
+
+def test_best_proven_rules_come_first_and_what_is_cut_is_counted():
+    lrn = Learner(window=500)
+    teach(lrn, ["ann"], 3, opener="Weak opener phrase stands here.")
+    teach(lrn, ["ann"], 30, opener="Strong opener phrase goes there.")
+    lrn.min_rate = 0.05
+    for r in lrn.propose()["proposed"]:
+        lrn.approve(r.id, by="Ann")
+    ctx = lrn.context("ann")
+    order = [i for i, t in enumerate(ctx.learned) if "strong" in t], [i for i, t in enumerate(ctx.learned) if "weak" in t]
+    assert order[0] and order[1] and max(order[0]) < min(order[1])
+    assert ctx.text() and ctx.dropped == 0
+    short = ctx.text(max_chars=170)
+    assert ctx.dropped > 0 and "weak" not in short

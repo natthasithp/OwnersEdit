@@ -80,6 +80,7 @@ class Rule:
     reworded: bool = False                            # approved in the person's own words
     evidence: list[str] = field(default_factory=list)
     against: list[str] = field(default_factory=list)
+    forever: bool = False                             # rejected for good: new edits do not bring it back
     history: list[dict] = field(default_factory=list)
 
 
@@ -88,6 +89,7 @@ class Context:
     hand: list[str]
     learned: list[str]
     examples: list[str]
+    dropped: int = 0        # learned rules that did not fit into the last text()
 
     def text(self, max_chars: int = 3000) -> str:
         """The block for the draft prompt. Hand rules are never cut; examples go first, then learned rules."""
@@ -103,6 +105,7 @@ class Context:
                 parts.append("Texts sent to this recipient before. Match tone and length only. Do not copy the "
                              "content; # stands for a number you must not guess:\n" + _bullets(examples))
             out = "\n\n".join(parts)
+            self.dropped = len(self.learned) - len(learned)
             if len(out) <= max_chars or not (learned or examples):
                 return out
             (examples or learned).pop()
@@ -216,14 +219,18 @@ class Learner:
         clash = self._clash(r, self._hand(r.recipient, r.kind))
         if clash:
             raise ValueError(f"a rule set by hand says otherwise: {clash}")
+        for o in self.rules("approved"):
+            if r.phrase and o.phrase == r.phrase and (o.recipient, o.kind) == (r.recipient, r.kind) \
+                    and {o.type, r.type} == {"avoid", "include"}:
+                raise ValueError(f"the opposite rule is in use, retire it first: {o.id}")
         r.status = "approved"
         r.history.append(_event("approved", _person(by), note))
         self._save(r)
         return r
 
-    def reject(self, rule_id: str, by: str, why: str = "") -> Rule:
-        """Not a rule. It can only come back on new edits, not on the ones already counted."""
-        return self._close(rule_id, "rejected", by, why, ("proposed",))
+    def reject(self, rule_id: str, by: str, why: str = "", *, forever: bool = False) -> Rule:
+        """Not a rule. It can only come back on new edits, not on the ones already counted; with forever=True never."""
+        return self._close(rule_id, "rejected", by, why, ("proposed",), forever)
 
     def retire(self, rule_id: str, by: str, why: str = "") -> Rule:
         """Take an approved rule, learned or set by hand, out of use."""
@@ -244,7 +251,7 @@ class Learner:
                    and not self._clash(r, hand)]
         own = {r.phrase: r.type for r in learned if r.recipient is not None and r.phrase}
         learned = [r for r in learned if r.recipient is not None or own.get(r.phrase, r.type) == r.type]
-        learned.sort(key=lambda r: r.recipient is None)          # rules for this recipient before shared ones
+        learned.sort(key=lambda r: (r.recipient is None, -len(r.evidence)))     # own rules first, then the best proven
         hand_texts = [r.text for r in hand]
         examples = []
         if rec is not None:
@@ -288,20 +295,23 @@ class Learner:
         return {"proposed": made, **stat}
 
     def review(self) -> list[dict]:
-        """Approved phrase rules that the person has gone against since: {"rule", "against": [pair ids]}.
-        Nothing is switched off by itself."""
+        """Approved phrase rules that the person lately goes against: {"rule", "against": [pair ids], "followed": n}.
+        Counted over the last 5 pairs since the approval where the phrase was at stake. Nothing is switched off by itself."""
         out = []
         for r in self.rules("approved"):
             if r.source != "learned" or r.type not in ("avoid", "include"):
                 continue
             since = max((h["at"] for h in r.history if h["event"] == "approved"), default="")
             gram = self.tok(r.phrase)
-            bad = [p.id for p in self._pairs(r.kind or None) if p.at > since
-                   and (r.recipient is None or p.recipient == r.recipient)
-                   and (T.contains(self.tok(p.sent), gram) if r.type == "avoid" else
-                        T.contains(self.tok(p.draft), gram) and not T.contains(self.tok(p.sent), gram))]
-            if len(bad) >= 2:
-                out.append({"rule": r, "against": bad})
+            stake = []
+            for p in self._pairs(r.kind or None):
+                if p.at > since and r.recipient in (None, p.recipient):
+                    was, now = (T.contains(self.tok(t), gram) for t in (p.draft, p.sent))
+                    if was or now:
+                        stake.append((p.id, now if r.type == "avoid" else not now))
+            bad = [pid for pid, against in stake[-5:] if against]
+            if len(bad) >= 2 and 2 * len(bad) >= len(stake[-5:]):
+                out.append({"rule": r, "against": bad, "followed": len(stake[-5:]) - len(bad)})
         return out
 
     def trend(self, recipient: Recipient = None, last: int = 20) -> dict:
@@ -438,6 +448,9 @@ class Learner:
                     or (r.type == "length" and o.type == "length")]
             if any(o.status not in _CLOSED for o in same):
                 continue
+            if any(o.forever and (o in same or (r.phrase and o.phrase and o.type == r.type and (
+                    self._has(r.phrase, o.phrase) or self._has(o.phrase, r.phrase)))) for o in before):
+                continue
             seen = {i for o in same for i in o.evidence}
             if same and len(set(r.evidence) - seen) < self.min_support:
                 continue                                          # refused before: only new edits bring it back
@@ -552,11 +565,12 @@ class Learner:
             raise KeyError(rule_id)
         return Rule(**doc)
 
-    def _close(self, rule_id: str, status: str, by: str, why: str, allowed: tuple[str, ...]) -> Rule:
+    def _close(self, rule_id: str, status: str, by: str, why: str, allowed: tuple[str, ...],
+               forever: bool = False) -> Rule:
         r = self._rule(rule_id)
         if r.status not in allowed:
             raise ValueError(f"this rule is {r.status}")
-        r.status = status
+        r.status, r.forever = status, forever
         r.history.append(_event(status, _person(by), why))
         self._save(r)
         return r

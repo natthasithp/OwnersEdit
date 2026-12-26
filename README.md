@@ -6,7 +6,7 @@ Your AI writes a draft, you change it and send it. The next draft has the same f
 (draft, text really sent), finds the changes you make again and again, and proposes them as short rules. You approve
 or refuse each one; approved rules go into the next draft prompt.
 
-Python 3.10+, standard library only, MIT licensed. English and Thai. Works without a model; with one it also finds
+`pip install ownersedit` · Python 3.10+, standard library only, MIT licensed. English and Thai. Works without a model; with one it also finds
 habits that never use the same words twice.
 
 ## Use
@@ -33,10 +33,11 @@ prompt += learner.context("ann@example.com", kind="mail").text()
 |---|---|
 | `add_rule(text, by, recipient=, keep=, avoid=, topic=)` | a rule set by hand, in force at once |
 | `approve_example(pair_id, by)` | lets one sent text be shown as an example, to the same recipient only, numbers masked |
+| `reject(rule_id, by, forever=)` | not a rule; it can come back on new edits, with `forever=True` never |
 | `retire(rule_id, by)` | takes a rule out of use, history stays |
 | `forget(recipient)` | deletes that recipient's texts and rules; shared rules left without enough evidence are deleted too |
 | `trial(rule_id, write)` | drafts old requests with and without the rule and compares both with what was really sent |
-| `review()` | approved rules the person has gone against since |
+| `review()` | approved rules the person goes against lately: at least half of the last 5 chances |
 | `trend()` | median share of the draft that had to change, now and before |
 
 ## What the code guarantees
@@ -80,6 +81,17 @@ against it. At most 10 proposals come out of one run.
 - 200 pairs of 300 words took 2 to 10 seconds without a model on a small ARM server, depending on the texts. Run `propose()` in the
   background, not in front of a user.
 
+## How this differs
+
+- **Style tools for one voice** (edit-learner, mannerism, Gradata) also turn edits into rules. We found none of them keeping
+  every person you write to apart. If you only want one voice, they are a good choice.
+- **Mail assistants** (inbox-zero) learn from your replies too, inside a whole mail application. This is a small part for
+  your own.
+- **Agent memory** (Mem0, Letta, LangMem) stores far more than writing rules. This does one thing, and a person approves it.
+- **Prompt optimisers** (GEPA) rewrite a prompt against a score. This adds short rules you can read and take out.
+
+Seen in December 2026, from their public pages.
+
 ## Your own storage
 
 Four methods: `put(table, key, doc)`, `get(table, key)`, `all(table)`, `delete(table, key)`. `doc` is a plain JSON dict.
@@ -95,6 +107,13 @@ Ideas only; no code was copied.
 - [Letta](https://github.com/letta-ai/letta-code) (Apache-2.0): rules the learner cannot change, a size limit, history
 - Writer's Loop by xxsang (MIT): a corrected fact is not a style, explicit beats inferred
 - Gradata (Apache-2.0): show rules the person has gone against
+- [edit-learner](https://github.com/migueluisoliveira/edit-learner) (MIT): two opposite rules cannot both be in use, recent edits
+  count, say what was left out of the prompt
+- [mannerism](https://pypi.org/project/mannerism/) (Apache-2.0): the best proven rules first
+- skill-smith by niiutaa: "not now" and "never" are different answers
 - [inbox-zero](https://github.com/elie222/inbox-zero) (AGPL-3.0): "would this still be right in a later message?", mail text is data
 - draftdiff by blakehallisey-arch (MIT): count against every chance, a moved phrase is not a change
 - decision-context-memory by NimaVahdat (MIT): a few short rules beat many raw examples
+
+Part of the same family: [OwnersWord](https://github.com/natthasithp/OwnersWord) (the person's yes before an agent acts) and
+[OwnersNumbers](https://github.com/natthasithp/OwnersNumbers) (is that figure in your data?). None needs another.
