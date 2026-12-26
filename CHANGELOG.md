@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0
+
+- `context(..., max_edits=n)`: the person's latest edits to the same recipient, as a note or as before → after, numbers masked.
+  Only with `Learner(sent_by_person=True)`, which also shows sent texts as examples without `approve_example`. Off by default.
+- `refuse(draft, why, recipient)`: a draft that was thrown away, with the reason.
+- `note(pair_id, text)`: your own one-line summary of an edit.
+- `is_private(text)` and `recipient_key(value)` are public: the checks for shared words and for "this is nobody".
+- Checking shared rules reads the texts once per run, not once per rule.
+- Stored data of 0.1.0 is read as it is. Pairs written by 0.2.0 have one more field, so 0.1.0 cannot read them.
+
 ## 0.1.0
 
 First release.

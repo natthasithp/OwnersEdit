@@ -77,6 +77,18 @@ def changed_runs(before: list[str], after: list[str]) -> tuple[list[list[str]], 
     return [g for g in gone if g], [c for c in came if c]
 
 
+def changed_part(before: str, after: str, around: int = 25) -> tuple[str, str]:
+    """Both texts without what they share at the start and the end, with a little text left around the change."""
+    a = 0
+    while a < min(len(before), len(after)) and before[a] == after[a]:
+        a += 1
+    z = 0
+    while z < min(len(before), len(after)) - a and before[-1 - z] == after[-1 - z]:
+        z += 1
+    a, z = max(0, a - around), max(0, z - around)
+    return tuple(("…" if a else "") + t[a:len(t) - z] + ("…" if z else "") for t in (before, after))  # type: ignore[return-value]
+
+
 def kept(before: list[str], after: list[str]) -> float:
     """How much of the shorter side is still the other one: 1 = only cut or only added to, 0 = written anew."""
     a, b = "".join(before), "".join(after)

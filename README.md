@@ -33,6 +33,9 @@ prompt += learner.context("ann@example.com", kind="mail").text()
 |---|---|
 | `add_rule(text, by, recipient=, keep=, avoid=, topic=)` | a rule set by hand, in force at once |
 | `approve_example(pair_id, by)` | lets one sent text be shown as an example, to the same recipient only, numbers masked |
+| `refuse(draft, why, recipient)` | keeps a draft you threw away, with the reason |
+| `note(pair_id, text)` | your own one-line summary of an edit |
+| `is_private(text)` | does a text repeat words found with one recipient only? For shared rules you keep elsewhere |
 | `reject(rule_id, by, forever=)` | not a rule; it can come back on new edits, with `forever=True` never |
 | `retire(rule_id, by)` | takes a rule out of use, history stays |
 | `forget(recipient)` | deletes that recipient's texts and rules; shared rules left without enough evidence are deleted too |
@@ -45,7 +48,9 @@ prompt += learner.context("ann@example.com", kind="mail").text()
 1. **Texts of one recipient never reach another.** No recipient, a stand-in such as `unknown` or `n/a`, several addresses
    at once, or a robot such as `noreply@` gets shared rules only. `Ann <ann@example.com>` and `ANN@example.com` are one
    recipient. The learner checks every row itself, also when your store returns too many rows or the wrong one.
-2. **Nothing learned is used before a named person approved it.**
+2. **Nothing learned is used before a named person approved it.** One exception, off by default: with
+   `Learner(sent_by_person=True)` you say that the person sends every text themselves. Then their own texts, and with
+   `context(..., max_edits=n)` their latest edits, are shown to that same recipient without another approval.
 3. **A rule set by hand wins**, also when it is written after the learned one. It is checked when a rule is proposed,
    approved and read.
 4. **A failed model call is counted as failed**, never as "nothing to learn".

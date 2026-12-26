@@ -63,6 +63,7 @@ class Pair:
     at: str = ""
     example: str = ""       # "" | "approved": may be shown as an example to the same recipient
     decided_by: str = ""
+    why: str = ""           # a draft that was thrown away: the reason given; sent is empty then
 
 
 @dataclass
@@ -90,11 +91,12 @@ class Context:
     hand: list[str]
     learned: list[str]
     examples: list[str]
+    edits: list[str] = field(default_factory=list)      # what the person changed in earlier drafts to this recipient
     dropped: int = 0        # learned rules that did not fit into the last text()
 
     def text(self, max_chars: int = 3000) -> str:
-        """The block for the draft prompt. Hand rules are never cut; examples go first, then learned rules."""
-        hand, learned, examples = list(self.hand), list(self.learned), list(self.examples)
+        """The block for the draft prompt. Hand rules are never cut; examples go first, then edits, then learned rules."""
+        hand, learned, examples, edits = list(self.hand), list(self.learned), list(self.examples), list(self.edits)
         while True:
             parts = []
             if hand:
@@ -102,14 +104,17 @@ class Context:
             if learned:
                 parts.append("Rules learned from the person's edits, approved. Follow them unless a rule above "
                              "says otherwise:\n" + _bullets(learned))
+            if edits:
+                parts.append("What the person changed in earlier drafts to this recipient. Do it right from the start; # "
+                             "stands for a number you must not guess:\n" + _bullets(edits))
             if examples:
                 parts.append("Texts sent to this recipient before. Match tone and length only. Do not copy the "
                              "content; # stands for a number you must not guess:\n" + _bullets(examples))
             out = "\n\n".join(parts)
             self.dropped = len(self.learned) - len(learned)
-            if len(out) <= max_chars or not (learned or examples):
+            if len(out) <= max_chars or not (learned or examples or edits):
                 return out
-            (examples or learned).pop()
+            (examples or edits or learned).pop()
 
 
 class Learner:
@@ -117,14 +122,16 @@ class Learner:
     change · min_recipients = different recipients behind a shared rule · min_kept = share of the text that must
     survive before a pair teaches phrases: in a text written anew every phrase is gone, which says nothing about one of
     them · conflicts(hand_text, learned_text) = your own check for clashes in meaning · tokenizer = a word segmenter,
-    better than the built-in one for Thai ·
+    better than the built-in one for Thai · sent_by_person = every text you record as sent was sent by the person, not
+    by a program: then it may be shown to the same recipient without approve_example() ·
     identify(recipient) = your own register: the account behind an address, None = nobody (your own mailbox, an
     address that two customers share)."""
 
     def __init__(self, store: Store | None = None, model: Model | None = None, *, min_support: int = 3,
                  min_rate: float = 0.75, min_recipients: int = 2, min_kept: float = 0.5,
                  window: int = 200, share: bool = True, conflicts: Callable[[str, str], bool] | None = None,
-                 tokenizer: T.Tokenizer = T.tokens, identify: Callable[[str], str | None] | None = None) -> None:
+                 tokenizer: T.Tokenizer = T.tokens, identify: Callable[[str], str | None] | None = None,
+                 sent_by_person: bool = False) -> None:
         if min_support < 2 or min_recipients < 2 or not 0.5 < min_rate <= 1:
             raise ValueError("min_support and min_recipients must be at least 2, min_rate above 0.5 and up to 1")
         if not 0 <= min_kept <= 1:
@@ -133,6 +140,7 @@ class Learner:
         self.model, self.conflicts, self.tok, self.identify = model, conflicts, tokenizer, identify
         self.min_support, self.min_rate, self.min_recipients = min_support, min_rate, min_recipients
         self.window, self.share, self.min_kept = window, share, min_kept
+        self.sent_by_person = sent_by_person
 
     # ---- pairs ----------------------------------------------------------------------------------------------
     def record(self, draft: str, sent: str, recipient: Recipient = None, *, kind: str = "", request: str = "",
@@ -151,6 +159,28 @@ class Learner:
         self.store.put("pairs", pid, asdict(Pair(pid, draft, sent, rec, kind, request, at)))
         return pid
 
+    def refuse(self, draft: str, why: str, recipient: Recipient = None, *, kind: str = "", id: str | None = None,
+               at: str | date | None = None) -> str:
+        """A draft the person threw away, with the reason. It is shown as an edit to the same recipient; no rule, no
+        example and no trend is made from it."""
+        if not T.norm(draft) or not T.norm(why):
+            raise ValueError("a refused draft needs the draft and the reason")
+        pid = id or _hash("refused", self._who(recipient) or "", kind, draft, why, _utc(at) if at else _now())
+        self.record(draft, draft, recipient, kind=kind, id=pid, at=at)
+        doc = self.store.get("pairs", pid)
+        self.store.put("pairs", pid, {**(doc or {}), "sent": "", "why": _writable(why)})
+        return pid
+
+    def note(self, pair_id: str, text: str) -> None:
+        """Your own one-line summary of an edit, in place of the model's. "" = the edit teaches nothing lasting."""
+        doc = self._get("pairs", pair_id)
+        if doc is None:
+            raise KeyError(pair_id)
+        line = T.norm(_visible(text))
+        if line and not _clean(line):
+            raise ValueError("a note is one short line without numbers or addresses")
+        self.store.put("notes", pair_id, {"of": _hash(doc["draft"], doc["sent"]), "note": line})
+
     def pairs(self, recipient: Recipient = None, kind: str | None = None) -> list[Pair]:
         """Pairs of one recipient, oldest first. No recipient = an empty list, never everybody's."""
         return self._own(self._who(recipient), kind)
@@ -162,6 +192,8 @@ class Learner:
             raise KeyError(pair_id)
         if recipient_key(doc.get("recipient")) is None:
             raise ValueError("a pair without a recipient can never be an example")
+        if doc.get("why"):
+            raise ValueError("a refused draft can never be an example")
         doc.update(example="approved", decided_by=_person(by))
         self.store.put("pairs", pair_id, doc)
 
@@ -172,7 +204,7 @@ class Learner:
         keys = {self._who(recipient), recipient_key(recipient)} - {None}
         if not keys:
             raise ValueError("forget needs a recipient")
-        gone = {p.id for p in self._pairs(None) if p.recipient in keys}
+        gone = {p.id for p in self._pairs(None, refused=True) if p.recipient in keys}
         for r in self.rules():
             if r.recipient in keys:
                 self.store.delete("rules", r.id)
@@ -239,16 +271,17 @@ class Learner:
         """Take an approved rule, learned or set by hand, out of use."""
         return self._close(rule_id, "retired", by, why, ("approved",))
 
-    def context(self, recipient: Recipient = None, kind: str = "", max_examples: int = 2) -> Context:
-        """What the next draft may see. Unknown recipient = shared rules only, also when identify() fails."""
+    def context(self, recipient: Recipient = None, kind: str = "", max_examples: int = 2, max_edits: int = 0) -> Context:
+        """What the next draft may see. Unknown recipient = shared rules only, also when identify() fails.
+        max_edits = how many of the person's latest edits to this same recipient to show (needs sent_by_person)."""
         try:
             rec = self._who(recipient)
         except Exception as e:
             LOG.warning("identify() failed (%s): shared rules only", type(e).__name__)
             rec = None
-        return self._context(rec, kind, max_examples)
+        return self._context(rec, kind, max_examples, max_edits)
 
-    def _context(self, rec: str | None, kind: str, max_examples: int) -> Context:
+    def _context(self, rec: str | None, kind: str, max_examples: int, max_edits: int = 0) -> Context:
         hand = self._hand(rec, kind)
         learned = [r for r in self.rules("approved") if r.source == "learned" and _applies(r, rec, kind)
                    and not self._clash(r, hand)]
@@ -260,11 +293,30 @@ class Learner:
         if rec is not None:
             for p in reversed(self._own(rec, kind)):
                 shown = _clip(T.mask_numbers(T.norm(p.sent)), 300)
-                if len(examples) < max_examples and p.example == "approved" and shown not in examples \
+                if len(examples) < max_examples and (self.sent_by_person or p.example == "approved") and shown not in examples \
                         and not any(self._has(p.sent, w) for r in hand for w in r.avoid):
                     examples.append(shown)
+        edits: list[str] = []
+        if rec is not None and self.sent_by_person:
+            for p in reversed(self._own(rec, kind, refused=True)):
+                line = self._edit_line(p) if len(edits) < max_edits else ""
+                if line and line not in edits and not any(self._has(p.sent, w) for r in hand for w in r.avoid):
+                    edits.append(line)
         return Context(hand_texts, [t for t in dict.fromkeys(r.text for r in learned) if t not in hand_texts],
-                       examples)
+                       examples, edits)
+
+    def _edit_line(self, p: Pair) -> str:
+        """What the person changed in one draft: the note when there is one, else before and after, numbers masked."""
+        if p.why:
+            return T.mask_numbers(f"Not sent: “{_clip(T.norm(p.draft), 160)}” — {_clip(T.norm(p.why), 160)}")
+        old = self.store.get("notes", p.id)
+        if old and old["of"] == _hash(p.draft, p.sent):
+            return old["note"]
+        before, after = (T.mask_numbers(T.norm(t)) for t in (p.draft, p.sent))
+        if before == after:
+            return ""                                             # sent as it was, or only a number was wrong
+        was, now = T.changed_part(before, after)
+        return f"“{_clip(was, 220)}” → “{_clip(now, 220)}”"
 
     # ---- learning -------------------------------------------------------------------------------------------
     def propose(self, *, max_model_calls: int = 40) -> dict:
@@ -296,6 +348,11 @@ class Learner:
                 lines = [(p, notes[p.id]) for p in group if notes.get(p.id)]
                 made += self._save_new(self._from_notes(rec, kind, lines, max_model_calls, stat), MAX_NEW - len(made))
         return {"proposed": made, **stat}
+
+    def is_private(self, text: str) -> bool:
+        """Does this text repeat words that only one recipient's texts contain? The check every shared rule goes
+        through, for the rules you keep elsewhere."""
+        return self._gives_away(text)
 
     def review(self) -> list[dict]:
         """Approved phrase rules that the person lately goes against: {"rule", "against": [pair ids], "followed": n}.
@@ -442,6 +499,7 @@ class Learner:
     def _save_new(self, found: list[Rule], room: int) -> list[Rule]:
         out: list[Rule] = []
         known = self.rules() if found else []
+        seen_texts: _Seen | None = None
         for r in found:
             if len(out) >= room:
                 break
@@ -460,7 +518,9 @@ class Learner:
                 continue                                          # refused before: only new edits bring it back
             if not self._enough(r) or self._clash(r, self._hand(r.recipient, r.kind)):
                 continue
-            if r.recipient is None and self._gives_away(r.text):
+            if r.recipient is None:
+                seen_texts = seen_texts or _Seen(self._pairs(None, refused=True))
+            if r.recipient is None and self._gives_away(r.text, seen_texts):
                 LOG.info("a shared rule was dropped: it repeats text found with one recipient only")
                 continue
             self._save(r)
@@ -501,35 +561,9 @@ class Learner:
                     return h.text
         return ""
 
-    def _gives_away(self, words: str) -> bool:
+    def _gives_away(self, words: str, seen: _Seen | None = None) -> bool:
         """Does a rule for everybody repeat something that only one recipient's texts contain?"""
-        where: dict[str | None, str] = {}
-        for p in self._pairs(None):
-            where[p.recipient] = where.get(p.recipient, "") + "\n" + T.norm(_visible(f"{p.draft}\n{p.sent}\n{p.request}"))
-        low = _visible(words).casefold()
-        if any(rec.casefold() in low for rec in where if rec and len(rec) >= 3):
-            return True
-        boxes = [rec.partition("@")[0] for rec in where if rec and "@" in rec]
-        if any(len(b) >= 4 and not b.isalpha() and b in low for b in boxes):      # "ann.lee"; plain words: see below
-            return True
-
-        def private(found: set[str | None]) -> bool:
-            return bool(found) and len(found - {None}) < 2
-        texts = {rec: t.casefold() for rec, t in where.items()}
-        if any(private({rec for rec, t in texts.items() if low[i:i + COPY_CHARS] in t})
-               for i in range(len(low) - COPY_CHARS + 1)):
-            return True
-        # a word that the texts only ever write with a capital is most likely a name, and so is a word of the address
-        seen = {rec: set(_WORD.findall(_LINK.sub(" ", t))) for rec, t in where.items()}
-        inside = {rec: {w for w in _WORD.findall(rec) if len(w) >= 4} for rec in where if rec and "@" in rec}
-        for w in {w.casefold() for w in _WORD.findall(words)}:
-            forms = {rec: [v for v in vs if v.casefold() == w] for rec, vs in seen.items()}
-            owners = {rec for rec, ws in inside.items() if w in ws}
-            if owners and private(owners | {rec for rec, vs in forms.items() if vs}):
-                return True
-            if all(v[0].isupper() for vs in forms.values() for v in vs) and private({k for k, vs in forms.items() if vs}):
-                return True
-        return False
+        return (seen or _Seen(self._pairs(None, refused=True))).private(words)
 
     # ---- small helpers -----------------------------------------------------------------------------------------
     def _get(self, table: str, key: str) -> dict | None:
@@ -542,14 +576,15 @@ class Learner:
         rec = recipient_key(recipient)
         return rec if rec is None or self.identify is None else recipient_key(self.identify(rec))
 
-    def _own(self, rec: str | None, kind: str | None) -> list[Pair]:
-        return [] if rec is None else [p for p in self._pairs(kind) if p.recipient == rec]
+    def _own(self, rec: str | None, kind: str | None, refused: bool = False) -> list[Pair]:
+        return [] if rec is None else [p for p in self._pairs(kind, refused) if p.recipient == rec]
 
-    def _pairs(self, kind: str | None) -> list[Pair]:
+    def _pairs(self, kind: str | None, refused: bool = False) -> list[Pair]:
+        """Refused drafts only on request: a rule, an example or a trend needs a text that was sent."""
         rows = [Pair(**d) for d in self.store.all("pairs")]
         for p in rows:
             p.recipient = recipient_key(p.recipient)
-        rows = [p for p in rows if kind is None or p.kind == kind]
+        rows = [p for p in rows if (kind is None or p.kind == kind) and (refused or not p.why)]
         return sorted(rows, key=lambda p: p.at)
 
     def _hand(self, rec: str | None, kind: str) -> list[Rule]:
@@ -583,6 +618,55 @@ class Learner:
 
     def _save(self, r: Rule) -> None:
         self.store.put("rules", r.id, asdict(r))
+
+
+class _Seen:
+    """Which recipient's texts hold what. Built once per run: reading every text again for every rule is slow."""
+
+    def __init__(self, pairs: list[Pair]) -> None:
+        parts: dict[str | None, list[str]] = {}
+        for p in pairs:
+            parts.setdefault(p.recipient, []).append(T.norm(_visible(f"{p.draft}\n{p.sent}\n{p.request}\n{p.why}")))
+        where = {rec: "\n".join(ts) for rec, ts in parts.items()}
+        self.recipients = [rec.casefold() for rec in where if rec and len(rec) >= 3]
+        boxes = [rec.partition("@")[0] for rec in where if rec and "@" in rec]
+        self.boxes = [b for b in boxes if len(b) >= 4 and not b.isalpha()]        # "ann.lee"; plain words: see private()
+        self.texts = {rec: t.casefold() for rec, t in where.items()}
+        self.forms: dict[str, dict[str | None, set[str]]] = {}                    # word -> recipient -> ways it is written
+        for rec, t in where.items():
+            for v in set(_WORD.findall(_LINK.sub(" ", t))):
+                self.forms.setdefault(v.casefold(), {}).setdefault(rec, set()).add(v)
+        self.inside: dict[str, set[str | None]] = {}                              # word of an address -> recipients
+        for rec in where:
+            for w in _WORD.findall(rec) if rec and "@" in rec else []:
+                if len(w) >= 4:
+                    self.inside.setdefault(w, set()).add(rec)
+
+    def private(self, words: str) -> bool:
+        low = _visible(words).casefold()
+        if any(rec in low for rec in self.recipients) or any(b in low for b in self.boxes):
+            return True
+
+        def one(found: set[str | None]) -> bool:
+            return bool(found) and len(found - {None}) < 2
+        for i in range(len(low) - COPY_CHARS + 1):
+            found: set[str | None] = set()
+            for rec, t in self.texts.items():
+                if low[i:i + COPY_CHARS] in t:
+                    found.add(rec)
+                    if len(found - {None}) > 1:
+                        break
+            if one(found):
+                return True
+        # a word that the texts only ever write with a capital is most likely a name, and so is a word of the address
+        for w in {w.casefold() for w in _WORD.findall(words)}:
+            forms = self.forms.get(w, {})
+            owners = self.inside.get(w, set())
+            if owners and one(owners | set(forms)):
+                return True
+            if one(set(forms)) and all(v[0].isupper() for vs in forms.values() for v in vs):
+                return True
+        return False
 
 
 def recipient_key(recipient: Recipient) -> str | None:

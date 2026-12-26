@@ -851,3 +851,101 @@ def test_broken_characters_dates_and_punctuation(tmp_path):
     with pytest.raises(TypeError):
         lrn.record("a", "b", "ann", at=5)
     st.close()
+
+
+# ---- 0.2.0: edits, refused drafts, notes ------------------------------------------------------------------------
+def mine(store, **kw):
+    lrn = Learner(store, sent_by_person=True, **kw)
+    lrn.record("The kite is red. It costs 500 today.", "The kite is blue. It costs 700 today.", "ann@kite.test", id="a", at="2026-01-01")
+    lrn.record("Choir secret draft words.", "Choir secret sent words.", "bo@choir.test", id="b", at="2026-01-02")
+    return lrn
+
+
+def test_edits_reach_the_same_recipient_only_and_numbers_are_masked(store):
+    lrn = mine(store)
+    got = lrn.context("ann@kite.test", max_edits=5)
+    assert len(got.edits) == 1 and "red" in got.edits[0] and "blue" in got.edits[0] and "#" in got.edits[0]
+    assert not any(c.isdigit() for c in got.text()) and "Choir" not in got.text() and "changed in earlier drafts" in got.text()
+    for nobody in (None, "unknown@kite.test", "@kite.test", "cy@new.test"):
+        assert lrn.context(nobody, max_edits=5).text() == ""
+    assert lrn.context("ann@kite.test").edits == []
+
+
+def test_edits_and_examples_need_the_word_that_a_person_sent_them(store):
+    mine(store)
+    got = Learner(store).context("ann@kite.test", max_edits=5)
+    assert got.edits == got.examples == []
+    assert len(Learner(store, sent_by_person=True).context("ann@kite.test").examples) == 1
+
+
+def test_an_edit_of_a_number_only_is_no_edit():
+    lrn = Learner(sent_by_person=True)
+    lrn.record("Ready at 9.", "Ready at 10.", "ann@kite.test")
+    assert lrn.context("ann@kite.test", max_edits=5).edits == []
+
+
+def test_a_note_stands_for_the_edit_and_an_empty_note_hides_it(store):
+    lrn = mine(store)
+    lrn.note("a", "Name the colour first")
+    assert lrn.context("ann@kite.test", max_edits=5).edits == ["Name the colour first"]
+    lrn.note("a", "")
+    assert lrn.context("ann@kite.test", max_edits=5).edits == []
+    with pytest.raises(ValueError):
+        lrn.note("a", "Always ask for 500")
+    with pytest.raises(KeyError):
+        lrn.note("none", "x")
+
+
+def test_a_refused_draft_is_shown_once_and_teaches_nothing_else(store):
+    lrn = Learner(store, sent_by_person=True)
+    ids = [lrn.refuse(f"{OPENER} {BODIES[i]}", "already told by phone", "ann@kite.test", at=f"2026-01-0{i + 1}") for i in range(4)]
+    got = lrn.context("ann@kite.test", max_edits=1)
+    assert len(got.edits) == 1 and "already told by phone" in got.edits[0] and got.examples == []
+    assert lrn.context("bo@choir.test", max_edits=5).edits == [] and lrn.pairs("ann@kite.test") == []
+    assert lrn.propose()["proposed"] == [] and lrn.trend()["pairs"] == 0
+    with pytest.raises(ValueError):
+        lrn.approve_example(ids[0], by="Ann")
+    with pytest.raises(ValueError):
+        lrn.refuse("x", " ", "ann@kite.test")
+    assert lrn.forget("ann@kite.test") == 4 and lrn.context("ann@kite.test", max_edits=5).edits == []
+
+
+def test_a_hand_rule_beats_an_edit(store):
+    lrn = mine(store)
+    lrn.add_rule("Never say blue", "Ann", avoid=["blue"])
+    assert lrn.context("ann@kite.test", max_edits=5).edits == []
+
+
+def test_a_long_block_drops_examples_then_edits_never_hand_rules():
+    lrn = mine(MemoryStore())
+    lrn.add_rule("Be kind", "Ann")
+    ctx = lrn.context("ann@kite.test", max_edits=5)
+    assert "Be kind" in ctx.text(max_chars=10) and "→" not in ctx.text(max_chars=10)
+
+
+def test_is_private():
+    lrn = Learner()
+    lrn.record("x", "Deliver to the silver river depot please", "ann@kite.test")
+    for who in ("ann@kite.test", "bo@choir.test"):
+        lrn.record("x", "keep the answer short and clear", who)
+    lrn.refuse("The golden harbour offer stands", "no", "ann@kite.test")
+    assert lrn.is_private("Always name the silver river depot") and lrn.is_private("Mention the golden harbour offer")
+    assert not lrn.is_private("Keep the answer short and clear")
+
+
+def test_shared_rules_read_the_texts_once(monkeypatch):
+    from ownersedit import core
+    built = []
+    real = core._Seen
+    monkeypatch.setattr(core, "_Seen", lambda pairs: built.append(1) or real(pairs))
+    lrn = Learner()
+    teach(lrn, ["ann@kite.test", "bo@choir.test"], n=6)
+    teach(lrn, ["ann@kite.test", "bo@choir.test"], n=6, opener="Please do not hesitate to call.", start=1)
+    assert len(lrn.propose()["proposed"]) >= 2 and len(built) == 1
+
+
+def test_the_same_edit_is_shown_once():
+    lrn = Learner(sent_by_person=True)
+    for n in (1, 2):
+        lrn.record(f"The kite is red {n}.", f"The kite is blue {n}.", "ann@kite.test")
+    assert len(lrn.context("ann@kite.test", max_edits=5).edits) == 1
