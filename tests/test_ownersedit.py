@@ -834,7 +834,7 @@ def test_invisible_signs_hide_nothing():
     for who in ("ann", "bo", "ann"):
         lrn.record("Dear friend, kites", "The heron nests behind our mill, kites" if who == "ann" else "Kites", who)
     assert [r for r in lrn.propose()["proposed"] if "heron" in r.text and r.recipient is None] == []
-    assert lrn._gives_away("The he\u200bron ne\u200bsts be\u200bhind o\u200bur mi\u200bll")
+    assert lrn._gives_away("he\u200bron ne\u200bsts be\u200bhind o\u200bur mi\u200bll")
     lrn = Learner(model=answer(rule="Leave out \u200boffers"))
     teach(lrn, ["ann"], 3)
     assert "Leave out offers" in texts(lrn.propose()["proposed"])
