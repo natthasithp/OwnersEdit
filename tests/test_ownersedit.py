@@ -949,3 +949,25 @@ def test_the_same_edit_is_shown_once():
     for n in (1, 2):
         lrn.record(f"The kite is red {n}.", f"The kite is blue {n}.", "ann@kite.test")
     assert len(lrn.context("ann@kite.test", max_edits=5).edits) == 1
+
+
+def test_your_own_finder_of_names():
+    def split(text):
+        return text.replace("เกาะว่าว", " เกาะว่าว ").split()
+
+    def fill(lrn):
+        lrn.record("ส่งของวันนี้", "ส่งของวันนี้ที่เกาะว่าว", "ann@kite.example")
+        lrn.record("send it today", "send it to sandytown today", "ann@kite.example")
+        lrn.record("ส่งของวันนี้", "ส่งของวันนี้ที่ท่าเรือ", "bo@choir.example")
+        lrn.record("send it today", "send it now", "bo@choir.example")
+        return lrn
+    own, plain = fill(Learner(names=split)), fill(Learner())
+    for name in ("ไปเกาะว่าว", "Go to Sandytown"):
+        assert own.is_private(name) and not plain.is_private(name)
+    assert not own.is_private("ส่งของวันนี้") and not own.is_private("send it") and not own.is_private("unheard of")
+    own.record("x", "sandytown", "cy@drum.example")
+    assert not own.is_private("Go to Sandytown")                  # two recipients: no longer one's own word
+
+    def broken(_text):
+        raise RuntimeError
+    assert fill(Learner(names=broken)).is_private("ส่งของวันนี้")      # cannot tell = private

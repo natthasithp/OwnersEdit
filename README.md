@@ -67,8 +67,8 @@ against it. At most 10 proposals come out of one run.
   phrase quoted in the hand rule, or your own `conflicts(hand_text, learned_text)`. Without these the prompt says the
   hand rule comes first, and that is up to the model.
 - A shared rule that a **model** wrote is checked for text, names written with a capital, and ids that belong to one
-  recipient. A reworded secret, or a Thai name inside a sentence, can pass. Read shared rules before approving them, or use
-  `share=False`.
+  recipient. A reworded secret, or a Thai name inside a sentence, can pass. For names, pass your own finder as
+  `names`. Read shared rules before approving them, or use `share=False`.
 - With `share=True` one prompt to your model holds the one-line preferences of several recipients. Each call that reads
   whole texts holds one pair. **Your model provider sees the texts**: choose one you may send them to.
 - Texts are stored as they are, unencrypted. Protect the database file.

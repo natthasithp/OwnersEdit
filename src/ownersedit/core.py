@@ -14,7 +14,7 @@ import logging
 import re
 import unicodedata
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timezone
 from statistics import median
@@ -124,6 +124,8 @@ class Learner:
     them · conflicts(hand_text, learned_text) = your own check for clashes in meaning · tokenizer = a word segmenter,
     better than the built-in one for Thai · sent_by_person = every text you record as sent was sent by the person, not
     by a program: then it may be shown to the same recipient without approve_example() ·
+    names(text) = the words of a text that may be a name, for Thai (it has no capitals to know a name by) and for names in
+    small letters: a shared rule may hold none that is found with one recipient only. Leave everyday words out ·
     identify(recipient) = your own register: the account behind an address, None = nobody (your own mailbox, an
     address that two customers share)."""
 
@@ -131,7 +133,7 @@ class Learner:
                  min_rate: float = 0.75, min_recipients: int = 2, min_kept: float = 0.5,
                  window: int = 200, share: bool = True, conflicts: Callable[[str, str], bool] | None = None,
                  tokenizer: T.Tokenizer = T.tokens, identify: Callable[[str], str | None] | None = None,
-                 sent_by_person: bool = False) -> None:
+                 sent_by_person: bool = False, names: Callable[[str], Iterable[str]] | None = None) -> None:
         if min_support < 2 or min_recipients < 2 or not 0.5 < min_rate <= 1:
             raise ValueError("min_support and min_recipients must be at least 2, min_rate above 0.5 and up to 1")
         if not 0 <= min_kept <= 1:
@@ -140,7 +142,7 @@ class Learner:
         self.model, self.conflicts, self.tok, self.identify = model, conflicts, tokenizer, identify
         self.min_support, self.min_rate, self.min_recipients = min_support, min_rate, min_recipients
         self.window, self.share, self.min_kept = window, share, min_kept
-        self.sent_by_person = sent_by_person
+        self.sent_by_person, self.names = sent_by_person, names
 
     # ---- pairs ----------------------------------------------------------------------------------------------
     def record(self, draft: str, sent: str, recipient: Recipient = None, *, kind: str = "", request: str = "",
@@ -563,7 +565,14 @@ class Learner:
 
     def _gives_away(self, words: str, seen: _Seen | None = None) -> bool:
         """Does a rule for everybody repeat something that only one recipient's texts contain?"""
-        return (seen or _Seen(self._pairs(None, refused=True))).private(words)
+        seen = seen or _Seen(self._pairs(None, refused=True))
+        if seen.private(words):
+            return True
+        try:
+            return self.names is not None and seen.lone(self.names(words))
+        except Exception as e:
+            LOG.warning("names() failed (%s): the text counts as one recipient's own", type(e).__name__)
+            return True
 
     # ---- small helpers -----------------------------------------------------------------------------------------
     def _get(self, table: str, key: str) -> dict | None:
@@ -641,6 +650,14 @@ class _Seen:
             for w in _WORD.findall(rec) if rec and "@" in rec else []:
                 if len(w) >= 4:
                     self.inside.setdefault(w, set()).add(rec)
+
+    def lone(self, words: Iterable[str]) -> bool:
+        """Is one of these words found with one recipient only?"""
+        for w in {_visible(w).strip().casefold() for w in words}:
+            found = {rec for rec, t in self.texts.items() if w and w in t}
+            if found and len(found - {None}) < 2:
+                return True
+        return False
 
     def private(self, words: str) -> bool:
         low = _visible(words).casefold()
