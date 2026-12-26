@@ -729,7 +729,7 @@ def test_review_looks_at_recent_chances_only():
         for _ in range(n):
             lrn.record(f"{OPENER} {BODIES[0]}", f"{OPENER if kept else ''} {BODIES[0]}", "ann")
     later(True, 2)
-    later(False, 4)
+    later(False, 3)
     assert lrn.review() == []                                      # gone against twice, but followed since
     later(True, 3)
     assert [(len(x["against"]), x["followed"]) for x in lrn.review()] == [(3, 2)]
@@ -749,9 +749,10 @@ def test_rejected_forever_stays_away_also_with_new_edits_and_other_length():
 def test_best_proven_rules_come_first_and_what_is_cut_is_counted():
     lrn = Learner(window=500)
     teach(lrn, ["ann"], 3, opener="Weak opener phrase stands here.")
-    teach(lrn, ["ann"], 30, opener="Strong opener phrase goes there.")
     lrn.min_rate = 0.05
-    for r in lrn.propose()["proposed"]:
+    first = lrn.propose()["proposed"]
+    teach(lrn, ["ann"], 30, opener="Strong opener phrase goes there.")
+    for r in first + lrn.propose()["proposed"]:
         lrn.approve(r.id, by="Ann")
     ctx = lrn.context("ann")
     order = [i for i, t in enumerate(ctx.learned) if "strong" in t], [i for i, t in enumerate(ctx.learned) if "weak" in t]
@@ -759,3 +760,90 @@ def test_best_proven_rules_come_first_and_what_is_cut_is_counted():
     assert ctx.text() and ctx.dropped == 0
     short = ctx.text(max_chars=170)
     assert ctx.dropped > 0 and "weak" not in short
+
+
+# ---- found by the second independent check -----------------------------------------------------------------------
+def test_a_phrase_quoted_by_hand_blocks_every_learned_rule_about_it():
+    for hand in ('Always end with "warm regards".', "Always end with “warm regards”.", "Always end with 'warm regards'."):
+        lrn = Learner(model=answer(rule="Do not write warm regards at the end."))
+        lrn.add_rule(hand, by="Ann")
+        for i, w in enumerate("abc"):
+            lrn.record(f"Draft about topic {w} closing one", f"Draft about topic {w} closing", f"{w}@kite.test")
+        assert [r for r in lrn.propose()["proposed"] if "regards" in r.text] == []
+    lrn = Learner()
+    lrn.add_rule('Always write "thank you".', by="Ann")
+    teach(lrn, ["ann", "bo"], opener="Thank you for choosing our farm.")
+    assert not any(r.phrase for r in lrn.propose()["proposed"])
+    teach(lrn, ["ann", "bo"])
+    other = next(r for r in lrn.propose()["proposed"] if r.phrase)
+    with pytest.raises(ValueError):
+        lrn.approve(other.id, by="Ann", text="Never write thank you.")
+
+
+def test_different_domains_stay_apart_and_odd_ends_are_stable():
+    assert recipient_key("ann@faß.test") != recipient_key("ann@fass.test")
+    assert recipient_key("<C001>") == "C001" and recipient_key("\udc80a") is None is recipient_key("\udc80@kite.test")
+    rng = random.Random(9)
+    for _ in range(20000):
+        key = recipient_key("".join(rng.choice("ab@.'\" <>:;-ßİ\u200b") for _ in range(rng.randint(1, 9))))
+        assert key is None or recipient_key(key) == key
+    lrn = Learner()
+    lrn.record("a b", "a c", "a@kite.test'.")
+    assert lrn.forget("a@kite.test'.") == 1 and lrn.store.all("pairs") == []
+
+
+@pytest.mark.parametrize("ids", [["0", "1", "2"], [0, 1, 99], "all"])
+def test_wrong_line_numbers_from_the_model_count_as_failed(ids):
+    lrn = Learner(model=answer(ids=ids))
+    teach(lrn, ["ann"], 3)
+    assert lrn.propose()["failed"] > 0
+
+
+def test_opposites_are_seen_across_kinds():
+    lrn = Learner(share=False)
+    teach(lrn, ["ann"], 3)
+    lrn.approve(next(r for r in lrn.propose()["proposed"] if r.phrase).id, by="Ann")
+    for i in range(3):
+        lrn.record(BODIES[i], f"{OPENER} {BODIES[i]}", "ann", kind="mail")
+    put = next(r for r in lrn.propose()["proposed"] if r.type == "include")
+    with pytest.raises(ValueError, match="opposite"):
+        lrn.approve(put.id, by="Ann")
+
+
+def test_forget_finds_rows_from_before_identify_and_by_account():
+    lrn = Learner()
+    lrn.record("a b", "a c", "ann@kite.test")
+    lrn.identify = {"ann@kite.test": "K1"}.get
+    lrn.record("a d", "a e", "ann@kite.test")
+    assert lrn.forget("ann@kite.test") == 2
+    lrn.record("a d", "a e", "ann@kite.test")
+    assert lrn.forget("K1") == 1
+
+
+@pytest.mark.parametrize("texts_", [[("ได้ค่ะ", "ได้ครับ"), ("มีค่ะ", "มีครับ"), ("ใช่ค่ะ", "ใช่ครับ")],
+                                    [("Ok. Cheers", "Ok. Thanks"), ("Fine. Cheers", "Fine. Thanks"), ("Yes. Cheers", "Yes. Thanks")]])
+def test_one_word_swapped_in_a_very_short_text_is_an_edit(texts_):
+    lrn = Learner()
+    for d, s in texts_:
+        lrn.record(d, s, "ann")
+    assert {r.type for r in lrn.propose()["proposed"]} >= {"avoid", "include"}
+
+
+def test_invisible_signs_hide_nothing():
+    lrn = Learner(model=answer(rule="The \u200bheron \u200bnests \u200bbehind \u200bour \u200bmill"))
+    for who in ("ann", "bo", "ann"):
+        lrn.record("Dear friend, kites", "The heron nests behind our mill, kites" if who == "ann" else "Kites", who)
+    assert [r for r in lrn.propose()["proposed"] if "heron" in r.text and r.recipient is None] == []
+    with pytest.raises(ValueError):
+        lrn.add_rule("Be brief", by="\u200b")
+
+
+def test_broken_characters_dates_and_punctuation(tmp_path):
+    st = SQLiteStore(str(tmp_path / "s.db"))
+    lrn = Learner(st)
+    lrn.record("a \udc80 b", "a c!", "ann", at=datetime(2026, 7, 10).date())
+    lrn.record("a c", "a c!", "ann")
+    assert lrn.trend()["unedited"] == 0 and lrn.pairs("ann")[0].at.startswith("2026-07-10T00:00")
+    with pytest.raises(TypeError):
+        lrn.record("a", "b", "ann", at=5)
+    st.close()

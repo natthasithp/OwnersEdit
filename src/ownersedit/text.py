@@ -82,6 +82,9 @@ def kept(before: list[str], after: list[str]) -> float:
     a, b = "".join(before), "".join(after)
     if a == b:
         return 1.0
+    ops = [o for o in SequenceMatcher(None, before, after, autojunk=False).get_opcodes() if o[0] != "equal"]
+    if len(ops) == 1 and max(ops[0][2] - ops[0][1], ops[0][4] - ops[0][3]) <= 4 and ops[0][1:] != (0, len(before), 0, len(after)):
+        return 1.0                                                # one word swapped is an edit, however short the text
     same = sum(n for n in (len("".join(before[i:i + n])) for i, _j, n in SequenceMatcher(
         None, before, after, autojunk=False).get_matching_blocks()) if n >= 5)       # shorter ones are coincidence
     return same / max(1, min(len(a), len(b)))

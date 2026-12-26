@@ -16,7 +16,7 @@ import unicodedata
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from statistics import median
 
 from . import text as T
@@ -45,6 +45,7 @@ _ADDRESS = re.compile(r"[^\s<>,;:\"()\[\]\\@]+@[^\s<>,;:\"()\[\]\\@]+")
 _CONTACT = re.compile(r"https?://|www\.|\S@\S", re.IGNORECASE)
 _LINK = re.compile(r"\S+@\S+|https?://\S+|www\.\S+", re.IGNORECASE)
 _WORD = re.compile(r"[^\W\d_]+")
+_QUOTED = re.compile(r"[“\"«„‟]([^“”\"«»„‟]+)[”\"»‟“]|‘([^‘’]+)’|(?<!\w)'([^']+)'(?!\w)")
 _CLOSED = ("rejected", "retired")
 MAX_RULE_CHARS = 200
 MAX_NEW = 10                # proposals in one run: a person has to read them. The rest comes next run
@@ -135,10 +136,11 @@ class Learner:
 
     # ---- pairs ----------------------------------------------------------------------------------------------
     def record(self, draft: str, sent: str, recipient: Recipient = None, *, kind: str = "", request: str = "",
-               id: str | None = None, at: str | datetime | None = None) -> str:
+               id: str | None = None, at: str | date | None = None) -> str:
         """Keep one pair. The same id again replaces the pair (a second send of the same draft)."""
         if not T.norm(draft) or not T.norm(sent):
             raise ValueError("a pair needs both the draft and the text that was sent")
+        draft, sent, request = _writable(draft), _writable(sent), _writable(request)
         at = _utc(at) if at else _now()
         rec = self._who(recipient)
         pid = id or _hash("pair", rec or "", kind, draft, sent, at)
@@ -166,12 +168,13 @@ class Learner:
     def forget(self, recipient: Recipient) -> int:
         """Delete everything kept about a recipient. Shared rules without enough behind them after that
         go too: their words may be the words of this recipient."""
-        rec = self._who(recipient)
-        if rec is None:
+        # also under the plain address (identify() may be newer than the row) and under an account id
+        keys = {self._who(recipient), recipient_key(recipient)} - {None}
+        if not keys:
             raise ValueError("forget needs a recipient")
-        gone = {p.id for p in self._pairs(None) if p.recipient == rec}
+        gone = {p.id for p in self._pairs(None) if p.recipient in keys}
         for r in self.rules():
-            if r.recipient == rec:
+            if r.recipient in keys:
                 self.store.delete("rules", r.id)
             elif gone & {*r.evidence, *r.against}:
                 r.evidence = [e for e in r.evidence if e not in gone]
@@ -220,7 +223,7 @@ class Learner:
         if clash:
             raise ValueError(f"a rule set by hand says otherwise: {clash}")
         for o in self.rules("approved"):
-            if r.phrase and o.phrase == r.phrase and (o.recipient, o.kind) == (r.recipient, r.kind) \
+            if r.phrase and o.phrase == r.phrase and o.recipient == r.recipient and (o.kind == r.kind or "" in (o.kind, r.kind)) \
                     and {o.type, r.type} == {"avoid", "include"}:
                 raise ValueError(f"the opposite rule is in use, retire it first: {o.id}")
         r.status = "approved"
@@ -320,7 +323,7 @@ class Learner:
         costs = [T.cost(p.draft, p.sent) for p in rows[-2 * last:]]
         now, before = costs[-last:], costs[:-last]
         return {"now": round(median(now), 3) if now else None, "before": round(median(before), 3) if before else None,
-                "unedited": round(sum(c == 0 for c in now) / len(now), 3) if now else None,
+                "unedited": round(sum(T.norm(p.draft) == T.norm(p.sent) for p in rows[-last:]) / len(now), 3) if now else None,
                 "pairs": len(now), "pairs_before": len(before)}
 
     def trial(self, rule_id: str, write: Callable[[str, str], str], max_pairs: int = 10) -> dict:
@@ -384,7 +387,7 @@ class Learner:
             if got is None or not isinstance(got.get("preference"), str):
                 stat["failed"] += got is not None
                 continue
-            note = T.norm(got["preference"])
+            note = T.norm(_visible(got["preference"]))
             out[p.id] = note if _clean(note) else ""
             stat["failed"] += note != out[p.id]                   # kept as "" all the same: asking again costs again
             self.store.put("notes", p.id, {"of": finger, "note": out[p.id]})
@@ -407,10 +410,11 @@ class Learner:
         out: list[Rule] = []
         taken: set[str] = set()
         good = [g for g in got or [] if isinstance(g, dict) and isinstance(g.get("rule"), str)
-                and isinstance(g.get("ids"), list) and _clean(T.norm(g["rule"]))]
+                and isinstance(g.get("ids"), list) and _clean(T.norm(_visible(g["rule"])))]
         stat["failed"] += len(good) < len(got or [])
         for g in good:
-            words = T.norm(g["rule"])
+            words = T.norm(_visible(g["rule"]))
+            stat["failed"] += any(_bad_ids(g.get(k), lines) for k in ("ids", "against"))
             ids = [i for i in _ids(g.get("ids"), lines) if i not in taken]
             against = [i for i in _ids(g.get("against"), lines) if i not in ids]
             if len(ids) >= self.min_support and len(ids) / (len(ids) + len(against)) >= self.min_rate:
@@ -484,7 +488,9 @@ class Learner:
             # words of a model or a person: nobody can tell for or against, so naming the phrase is enough
             if (r.type == "style" or r.reworded) and any(self._has(r.text, w) for w in h.keep + h.avoid):
                 return h.text
-            if r.phrase and self._has(h.text, r.phrase):          # the person already ruled on this very phrase
+            # the person already ruled on this very phrase, or quoted one that the learned rule is about
+            quoted = [q for m in _QUOTED.findall(h.text) for q in m if q]
+            if (r.phrase and self._has(h.text, r.phrase)) or any(self._has(r.text, q) for q in quoted):
                 return h.text
             if self.conflicts is not None:
                 try:
@@ -499,8 +505,8 @@ class Learner:
         """Does a rule for everybody repeat something that only one recipient's texts contain?"""
         where: dict[str | None, str] = {}
         for p in self._pairs(None):
-            where[p.recipient] = where.get(p.recipient, "") + "\n" + T.norm(f"{p.draft}\n{p.sent}\n{p.request}")
-        low = words.casefold()
+            where[p.recipient] = where.get(p.recipient, "") + "\n" + T.norm(_visible(f"{p.draft}\n{p.sent}\n{p.request}"))
+        low = _visible(words).casefold()
         if any(rec.casefold() in low for rec in where if rec and len(rec) >= 3):
             return True
         boxes = [rec.partition("@")[0] for rec in where if rec and "@" in rec]
@@ -588,10 +594,12 @@ def recipient_key(recipient: Recipient) -> str | None:
         return None                                               # a list, a dict, NaN, bytes: not one recipient
     key = _plain(str(recipient))
     if "@" in key:
-        return _mailbox(key)
+        return None if any(unicodedata.category(c) == "Cs" for c in key) else _mailbox(key)
+    if key.endswith("<>") or any(unicodedata.category(c) == "Cs" for c in key):
+        return None
+    key = key.strip("<> ")
     bare = "".join(c for c in key.casefold() if unicodedata.category(c)[0] in "LMN")
-    if not bare or bare in _NO_RECIPIENT or re.fullmatch(r"-\d+|0+", key) or re.search(r"[,;<>]", key.strip("<>")) \
-            or key.endswith("<>"):
+    if not bare or bare in _NO_RECIPIENT or re.fullmatch(r"-\d+|0+", key) or re.search(r"[,;<>]", key):
         return None
     return key                                                    # ids can differ by capitals alone
 
@@ -603,7 +611,7 @@ def _mailbox(key: str) -> str | None:
         name, addr = key[:-1].rsplit("<", 1)
     if addr[:7].casefold() == "mailto:":
         addr = addr[7:].partition("?")[0]
-    addr, name = (_plain(t.strip().strip("'").casefold()).rstrip(".") for t in (addr, name.strip().strip('"')))
+    addr, name = (_plain(t.lower()).strip(" '\"").rstrip(" '\".") for t in (addr, name))      # casefold() makes ß and ss one
     local = addr.partition("@")[0]
     if not _ADDRESS.fullmatch(addr) or ("@" in name and name != addr) or _ROBOT.fullmatch(local) \
             or "".join(c for c in local if c.isalnum()) in _NO_MAILBOX:
@@ -637,8 +645,22 @@ def _ids(raw, lines: list[tuple[Pair, str]]) -> list[str]:
     return [lines[i][0].id for i in dict.fromkeys(good)]
 
 
+def _bad_ids(raw, lines: list[tuple[Pair, str]]) -> bool:
+    return raw is not None and (not isinstance(raw, list) or any(type(i) is not int or not 0 <= i < len(lines) for i in raw))
+
+
+def _visible(text: str) -> str:
+    """Without the signs that nobody can see: they could hide a copied sentence from a check."""
+    return "".join(c for c in text if unicodedata.category(c) != "Cf")
+
+
+def _writable(text: str) -> str:
+    """Broken mail decoding leaves half characters that no file can hold."""
+    return text.encode("utf-8", "replace").decode()
+
+
 def _person(by: str) -> str:
-    if not T.norm(by):
+    if not T.norm(_visible(by)):
         raise ValueError("say which person decided")
     return T.norm(by)
 
@@ -647,9 +669,12 @@ def _event(event: str, by: str, note: str = "") -> dict:
     return {"event": event, "by": by, "at": _now(), "note": note}
 
 
-def _utc(at: str | datetime) -> str:
+def _utc(at: str | date) -> str:
     """One form for every time. Python 3.10 reads fewer forms than databases write, such as "10:59:43.86+00"."""
+    if not isinstance(at, (str, date)):
+        raise TypeError("at is a text such as 2026-07-10T10:59, a date or a datetime")
     if not isinstance(at, datetime):
+        at = str(at)
         m = re.fullmatch(r"(\d{4}-\d\d-\d\d[T ]\d\d:\d\d)(:\d\d)?(?:[.,](\d+))?\s*(?:([+-]\d\d)(?::?(\d\d))?|[Zz])?",
                          at.strip())
         if m:

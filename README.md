@@ -21,9 +21,9 @@ learner.record(draft, sent, recipient="ann@example.com", kind="mail")
 
 # now and then
 for rule in learner.propose()["proposed"]:
-    print(rule.id, rule.recipient or "everybody", rule.text, len(rule.evidence))
-# after the person has read it:
-learner.approve(rule.id, by="Sam")                 # or approve(..., text="my wording"), reject(...)
+    print(rule.recipient or "everybody", rule.text, len(rule.evidence))
+    if input("Use this rule? ") == "yes":
+        learner.approve(rule.id, by="Sam")         # or approve(..., text="my wording"), reject(...)
 
 # before every draft
 prompt += learner.context("ann@example.com", kind="mail").text()
@@ -37,7 +37,7 @@ prompt += learner.context("ann@example.com", kind="mail").text()
 | `retire(rule_id, by)` | takes a rule out of use, history stays |
 | `forget(recipient)` | deletes that recipient's texts and rules; shared rules left without enough evidence are deleted too |
 | `trial(rule_id, write)` | drafts old requests with and without the rule and compares both with what was really sent |
-| `review()` | approved rules the person goes against lately: at least half of the last 5 chances |
+| `review()` | approved rules the person goes against lately: at least 2, and at least half, of the last 5 chances |
 | `trend()` | median share of the draft that had to change, now and before |
 
 ## What the code guarantees
@@ -52,7 +52,8 @@ prompt += learner.context("ann@example.com", kind="mail").text()
 
 A rule needs 3 different pairs, 75% of the chances, and for a rule for everybody 2 different recipients. All three can
 be changed, not switched off. A phrase is learned only from texts that were edited, not written anew: at least half of
-the shorter text must be found in the other one (`min_kept=0.5`; 0 = learn from every pair, with many weak proposals). For a rule written by a model, the 75% counts the edits the model itself lists for and
+the shorter text must be found in the other one (`min_kept=0.5`; 0 = learn from every pair, with many weak proposals). A short
+text with several small changes can count as written anew. For a rule written by a model, the 75% counts the edits the model itself lists for and
 against it. At most 10 proposals come out of one run.
 
 ## What it cannot guarantee
@@ -73,12 +74,13 @@ against it. At most 10 proposals come out of one run.
   all: pass `None` when you do not know. Capitals count, except in mail addresses.
 - The package cannot know that two addresses belong to one customer, that two customers share an address, or which
   mailboxes are your own. Tell it: `Learner(..., identify=my_register)`, a function from address to account id, or `None`
-  for nobody. When it fails, `context()` gives shared rules only and the other calls raise.
+  for nobody. Set it from the start and keep it: pairs are stored under the answer it gave then. `forget()` looks under that
+  answer today, the plain address and an account id. When it fails, `context()` gives shared rules only and the other calls raise.
 - A pair recorded without a recipient cannot be found by `forget()`.
 - Numbers, months and weekdays are never learned. Other facts can be: a name you always correct for one recipient is
   proposed for that recipient. Reject it if it is not a rule.
 - Without a model, very short changes are not learned, except Thai polite words (ค่ะ, ครับ, ดิฉัน, ผม).
-- 200 pairs of 300 words took 2 to 10 seconds without a model on a small ARM server, depending on the texts. Run `propose()` in the
+- 200 pairs of 300 words took 2 to 20 seconds without a model on a small ARM server, depending on the texts. Run `propose()` in the
   background, not in front of a user.
 
 ## How this differs
