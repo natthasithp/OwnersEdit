@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+
+One set: only what its owner's system runs every day. **Not compatible with 0.2.0.**
+
+- New: `own`, `examples`, `one_recipients` and `mask_numbers`, plain functions over the rows you hand in.
+- Removed: `Learner`, the stores, proposing and approving rules, hand rules, model calls, `forget`, `trial`, `review`, `trend`.
+- `recipient_key` and the checks for one recipient's words are the same as in 0.2.0.
+
 ## 0.2.0
 
 - `context(..., max_edits=n)`: the person's latest edits to the same recipient, as a note or as before → after, numbers masked.

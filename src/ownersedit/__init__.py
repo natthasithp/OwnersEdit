@@ -1,6 +1,5 @@
-"""Learn lasting writing rules from (AI draft, text the person really sent) pairs."""
-from .core import Context, Learner, Pair, Rule, recipient_key
-from .store import MemoryStore, SQLiteStore, Store
+"""Which past edits may the next AI draft see? One recipient's texts never reach another."""
+from .core import examples, mask_numbers, one_recipients, own, recipient_key
 
-__all__ = ["Context", "Learner", "MemoryStore", "Pair", "Rule", "SQLiteStore", "Store", "recipient_key"]
-__version__ = "0.2.0"
+__all__ = ["examples", "mask_numbers", "one_recipients", "own", "recipient_key"]
+__version__ = "0.3.0"
