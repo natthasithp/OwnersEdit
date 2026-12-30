@@ -1,18 +1,17 @@
 # OwnersEdit
 
-Picks which of your past edits the next AI draft may see, and keeps every customer's text apart.
+OwnersEdit selects which past edits of AI drafts may be shown to a model as examples, and separates the texts of different recipients.
 
-An AI writes a draft, you change it and send it. The next draft should learn from that change. But an edit made for one customer can hold
-their prices, names or addresses, and those must not turn up in a mail to somebody else. OwnersEdit takes the rows from your own database
-and returns only the ones that are safe to show.
+Edits made by a person to an AI draft are useful as examples for later drafts. An edit made for one customer can contain prices, names or addresses that must not appear in a message to
+another. OwnersEdit receives rows from an existing database and returns only those that are permitted for the given recipient.
 
-In our own system it runs for every AI draft of a mail or a chat message to a customer or supplier:
+## Features
 
-- It picks the owner's earlier edits for that same customer, and texts he sent them unchanged, with the numbers masked.
-- When the same kind of edit keeps coming back, our system proposes a rule for all drafts. OwnersEdit decides whether that rule may be used
-  by itself, or holds one customer's own words and has to be read by a person first.
-
-Finding the rules, storing the texts and asking the model are our own code and not in this package.
+- Selection of past edits by recipient, with normalization of addresses and identifiers
+- Selection of examples from texts sent without modification, with masked numbers
+- Test whether a learned rule is general or contains content of one recipient
+- English and Thai
+- No model calls, no storage, standard library only
 
 ## Install
 
@@ -22,7 +21,7 @@ pip install ownersedit
 
 Python 3.10 or newer, standard library only. English and Thai. It calls no model and stores nothing.
 
-## Example
+## Quick start
 
 ```python
 from ownersedit import examples, mask_numbers, one_recipients, own
@@ -51,57 +50,68 @@ mask_numbers("12 bags on 7/5/2026 at 09:30")
 # '# bags on # at #'
 ```
 
-## Functions
+## API reference
 
-There is no settings file. Everything is an argument.
+The package has no configuration file. All settings are arguments.
 
 | Call | Returns |
 |---|---|
-| `own(rows, recipients)` | your `anything` of the rows that belong to one of `recipients`, in the order given |
-| `examples(rows, recipients, limit, usable=)` | the newest different texts, one line each, 20 to 300 characters, numbers as `#`. `usable(text)` is your own last check |
+| `own(rows, recipients)` | the fourth element of the rows that belong to one of `recipients`, in the order given |
+| `examples(rows, recipients, limit, usable=)` | the newest different texts, one line each, 20 to 300 characters, numbers as `#`. `usable(text)` is an optional final filter |
 | `one_recipients(rule, rows, learned_from, names=)` | `True` when fewer than two known recipients taught the rule, or when it holds text, an address or a name found with one recipient only |
 | `mask_numbers(text)` | the text with numbers, dates and times as `#` |
-| `recipient_key(value)` | one spelling per recipient, `None` = nobody |
+| `recipient_key(value)` | one spelling per recipient, `None` = no recipient |
 
-- `None`, a stand-in such as `unknown` or `n/a`, several addresses at once and robots such as `noreply@` are nobody. Nobody gets no rows, and
-  no rows are taken from it.
+- `None`, placeholders such as `unknown` or `n/a`, multiple addresses in one value and automated senders such as `noreply@` count as no recipient.
+  No rows are returned for them and none are taken from them.
 - `Ann <ann@example.com>` and `ANN@example.com` are the same recipient.
-- The functions raise when they cannot tell. Catch that on your side and show nothing.
+- The functions raise an exception if the result cannot be determined. The caller must catch it and show no examples.
 
-## Limits
+## Limitations
 
 - It cannot know that two addresses belong to one customer, or that two customers share one. Hand in all keys of a customer, and one id per
   customer in `learned_from`.
 - It knows a name by its capital letter. For Thai, and for names in small letters, pass `names`: a function that returns the words of a text
   that may be a name, without everyday words.
-- A secret in other words can still pass. Read a rule before it goes to everybody.
+- Confidential content in paraphrased form is not detected. Rules should be reviewed before they apply to all recipients.
 - `mask_numbers` hides digits, not numbers written as words.
-- Whether drafts need fewer edits because of it is not proven. In our own system the number was already falling before we started using it.
+- An effect on the number of edits has not been demonstrated. On the maintainer's system, the number was already decreasing before the package was introduced.
 
-0.3.0 is not compatible with 0.2.0: learning rules, storing pairs and asking a model are gone. Pin `ownersedit==0.2.0` if you use them.
+## Production use
+
+The package is used on the maintainer's production system for every AI draft of an email or chat message to a customer or supplier:
+
+- `own` and `examples` select the owner's previous edits for the same customer and texts sent to that customer without modification, with masked numbers.
+- `one_recipients` classifies rules that the system derives from recurring edits. A rule is applied automatically, or, if it contains the wording of one customer, submitted to a person for review.
+
+Derivation of rules, storage of texts and model calls are implemented in the surrounding system and are not part of this package.
+
+## Migration from 0.2.0
+
+0.3.0 is not compatible with 0.2.0: rule learning, storage of pairs and model calls were removed. They remain available in `ownersedit==0.2.0`.
 
 ## Releases
 
-A new version is published as a trial first, with a number that ends in `rc1`. pip gives you a trial only when you ask for it, by that exact number or
-with `--pre`. We run the trial on our own server. If nothing breaks, the same code is published as the real version. If something does, we fix it and
-publish the next trial. We started this on 29 December 2026; 0.3.0 came out before that.
+Every version is first published as a release candidate, numbered `rc1` and upwards. pip installs a candidate only if the exact version or `--pre` is
+specified. The candidate is deployed on the maintainer's production system. If no fault occurs, the same code is published as the final version; otherwise a
+corrected candidate follows. This procedure has been in effect since 29 December 2026; 0.3.0 was released before it.
 
-What changed in each version is in the [CHANGELOG](https://github.com/natthasithp/OwnersEdit/blob/main/CHANGELOG.md).
+Changes per version are listed in the [CHANGELOG](https://github.com/natthasithp/OwnersEdit/blob/main/CHANGELOG.md).
 
 ## The Owners packages
 
 Each one installs and works on its own.
 
-- [OwnersAsk](https://github.com/natthasithp/OwnersAsk): hands a whole task to a cheaper model and returns one small packet
-- [OwnersEdit](https://github.com/natthasithp/OwnersEdit): picks which past edits the next AI draft may see
-- [OwnersFix](https://github.com/natthasithp/OwnersFix): checks a fix an AI made by itself before it goes in
-- [OwnersMask](https://github.com/natthasithp/OwnersMask): turns a database dump into a copy with made-up people in it
-- [OwnersNumbers](https://github.com/natthasithp/OwnersNumbers): checks that every figure in a text stands in its sources
-- [OwnersRead](https://github.com/natthasithp/OwnersRead): turns books and documents into checked, searchable notes
-- [OwnersSecret](https://github.com/natthasithp/OwnersSecret): hides secret values in what an AI coding agent reads back
-- [OwnersTrace](https://github.com/natthasithp/OwnersTrace): counts the library functions your tests really call
-- [OwnersUpdate](https://github.com/natthasithp/OwnersUpdate): updates a Docker Compose service, and rolls it back with its data when the check fails
-- [OwnersWord](https://github.com/natthasithp/OwnersWord): lets an AI agent act only on an order the owner typed
+- [OwnersAsk](https://github.com/natthasithp/OwnersAsk): delegates a task to a lower-cost model and returns one size-capped, draft-only packet
+- [OwnersEdit](https://github.com/natthasithp/OwnersEdit): selects which past edits the next AI draft may use, separated by recipient
+- [OwnersFix](https://github.com/natthasithp/OwnersFix): checks a fix generated by an AI agent for weakened tests and protected paths before it is merged
+- [OwnersMask](https://github.com/natthasithp/OwnersMask): replaces personal data in PostgreSQL and MariaDB dumps with consistent synthetic values
+- [OwnersNumbers](https://github.com/natthasithp/OwnersNumbers): verifies that every figure in a text occurs in its sources
+- [OwnersRead](https://github.com/natthasithp/OwnersRead): converts books and documents into source-checked, searchable notes
+- [OwnersSecret](https://github.com/natthasithp/OwnersSecret): masks secret values in the tool output of an AI coding agent
+- [OwnersTrace](https://github.com/natthasithp/OwnersTrace): counts the library functions that a test run executes
+- [OwnersUpdate](https://github.com/natthasithp/OwnersUpdate): updates a Docker Compose service and restores version and data when a check fails
+- [OwnersWord](https://github.com/natthasithp/OwnersWord): permits agent actions only on an order typed by the owner
 
 MIT licensed.
 
